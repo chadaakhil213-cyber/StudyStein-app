@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+storage/uploads/**
+storage/exports/**
+storage/tmp/**
+data/*.sqlite*
+playwright-report/
+test-results/
+coverage/
+.DS_Store
+Thumbs.db
+*.log
+.manus/

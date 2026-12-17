@@ -1,0 +1,3 @@
+# Visual assets
+
+Before the local app interface was created, the image search tool was used to review educational science imagery from Unsplash and other indexed image sources. StudyStein's first interface does not depend on a third-party photo: the brief calls for original, source-controlled SVG branding, and the initial lesson visualizations are deterministic vector diagrams so classroom labels remain legible and editable. The selected third-party image result was not bundled or hot-linked because its exact author/license could not be confirmed from the image-search record. All delivered marks (`public/logo.svg`, `public/brand-mark.svg`, and `public/favicon.svg`) are original SVG source created for this project.
