@@ -40,4 +40,4 @@
 
 ## GitHub
 
-The requested private repository exists at <https://github.com/chadaakhil213-cyber/StudyStein-app>. This project directory is being initialized as a separate repository for its initial source commit; the unrelated account-wide Git root remains untouched.
+The requested private repository is <https://github.com/chadaakhil213-cyber/StudyStein-app>. The initial source commit is pushed to `main`; the unrelated account-wide Git root remains untouched.
