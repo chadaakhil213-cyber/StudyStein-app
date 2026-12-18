@@ -4,17 +4,50 @@ import mammoth from 'mammoth';
 import pdfParse from 'pdf-parse';
 import { createCanvas } from '@napi-rs/canvas';
 
-export interface ExtractedMaterial { text: string; pageCount: number; method: string }
+export interface ExtractedMaterial {
+  text: string;
+  pageCount: number;
+  method: string;
+  headings: string[];
+}
+
 const MAX_OCR_PAGES = 12;
 let workerPromise: Promise<Awaited<ReturnType<typeof import('tesseract.js')['createWorker']>>> | undefined;
+
 async function ocrImage(bytes: Buffer): Promise<string> {
   workerPromise ??= import('tesseract.js').then(({ createWorker }) => createWorker(process.env.OCR_LANG || 'eng'));
   const worker = await workerPromise;
   const result = await worker.recognize(bytes);
   return result.data.text.trim();
 }
+
 function decodeXml(text: string) {
   return text.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'");
+}
+
+export function extractHeadings(text: string): string[] {
+  const headings = new Set<string>();
+  const lines = text.split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.length < 4 || line.length > 90) continue;
+    const markerMatch = line.match(/^\[(Page|Slide)\s+\d+\]\s+(.{4,80})/i);
+    if (markerMatch) {
+      const candidate = markerMatch[2].split(/[.?!]/)[0].trim();
+      if (candidate.length >= 4 && candidate.length <= 75) headings.add(candidate);
+      continue;
+    }
+    if (
+      /^#{1,4}\s+/.test(line) ||
+      /^(Chapter|Unit|Section|Module|Lesson|Part)\s+\d+/i.test(line) ||
+      (/^\d+(?:\.\d+)*\.?\s+[A-Z]/.test(line) && !line.endsWith('.')) ||
+      (/^[A-Z][A-Za-z0-9\s,&-]{3,65}$/.test(line) && !line.endsWith('.'))
+    ) {
+      headings.add(line.replace(/^#{1,4}\s+/, '').trim());
+    }
+    if (headings.size >= 16) break;
+  }
+  return Array.from(headings);
 }
 
 export async function extractMaterial(buffer: Buffer, mime: string, originalName: string): Promise<ExtractedMaterial> {
@@ -30,7 +63,10 @@ export async function extractMaterial(buffer: Buffer, mime: string, originalName
         const textContent = await page.getTextContent();
         const words = textContent.items.flatMap(item => ('str' in item && item.str ? [item.str] : []));
         const pageText = words.join(' ').trim();
-        if (pageText.length > 45) { chunks.push(`[Page ${pageNo}] ${pageText}`); continue; }
+        if (pageText.length > 45) {
+          chunks.push(`[Page ${pageNo}] ${pageText}`);
+          continue;
+        }
         const worker = await (workerPromise ??= import('tesseract.js').then(({ createWorker }) => createWorker(process.env.OCR_LANG || 'eng')));
         const viewport = page.getViewport({ scale: 1.45 });
         const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
@@ -43,12 +79,23 @@ export async function extractMaterial(buffer: Buffer, mime: string, originalName
       if (!text.trim()) throw new Error('No readable text was found.');
       const note = document.numPages > limit ? `\n[OCR limited to first ${limit} pages of ${document.numPages}.]` : '';
       const usedOcr = chunks.some(chunk => /\[Page \d+\] [\s\S]{0,45}$/.test(chunk));
-      return { text: `${text}${note}`, pageCount: document.numPages, method: usedOcr ? 'PDF text extraction and OCR (Tesseract.js)' : 'PDF text extraction' };
+      const fullText = `${text}${note}`;
+      return {
+        text: fullText,
+        pageCount: document.numPages,
+        method: usedOcr ? 'PDF text extraction and OCR (Tesseract.js)' : 'PDF text extraction',
+        headings: extractHeadings(fullText),
+      };
     } catch (error) {
       try {
         const pdf = await pdfParse(buffer, { max: 0 });
-        if (pdf.text.trim()) return { text: pdf.text.trim(), pageCount: pdf.numpages || 0, method: 'PDF text extraction (page references unavailable)' };
-      } catch { /* Report the more actionable PDF.js/OCR error below. */ }
+        if (pdf.text.trim()) {
+          const text = pdf.text.trim();
+          return { text, pageCount: pdf.numpages || 0, method: 'PDF text extraction (page references unavailable)', headings: extractHeadings(text) };
+        }
+      } catch {
+        // Report the more actionable PDF.js/OCR error below.
+      }
       throw new Error(`This PDF could not be extracted or OCRed: ${error instanceof Error ? error.message : 'invalid PDF'}`);
     }
   }
@@ -56,11 +103,13 @@ export async function extractMaterial(buffer: Buffer, mime: string, originalName
     const result = await mammoth.extractRawText({ buffer });
     const text = result.value.trim();
     if (!text) throw new Error('No readable text was found in this DOCX.');
-    return { text, pageCount: 0, method: 'DOCX text extraction (page references unavailable)' };
+    return { text, pageCount: 0, method: 'DOCX text extraction (page references unavailable)', headings: extractHeadings(text) };
   }
   if (ext === 'pptx' || mime.includes('presentationml')) {
     const archive = await JSZip.loadAsync(buffer);
-    const slideNames = Object.keys(archive.files).filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name)).sort((a, b) => Number(a.match(/slide(\d+)/)?.[1]) - Number(b.match(/slide(\d+)/)?.[1]));
+    const slideNames = Object.keys(archive.files)
+      .filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+      .sort((a, b) => Number(a.match(/slide(\d+)/)?.[1]) - Number(b.match(/slide(\d+)/)?.[1]));
     const pages: string[] = [];
     for (const name of slideNames) {
       const xml = await archive.file(name)!.async('string');
@@ -69,12 +118,12 @@ export async function extractMaterial(buffer: Buffer, mime: string, originalName
     }
     const text = pages.join('\n\n');
     if (!text.trim()) throw new Error('No readable slide text was found in this PPTX.');
-    return { text, pageCount: slideNames.length, method: 'PPTX slide text extraction' };
+    return { text, pageCount: slideNames.length, method: 'PPTX slide text extraction', headings: extractHeadings(text) };
   }
-  if (mime.startsWith('image/') || ['png','jpg','jpeg'].includes(ext)) {
+  if (mime.startsWith('image/') || ['png', 'jpg', 'jpeg'].includes(ext)) {
     const text = await ocrImage(buffer);
     if (!text) throw new Error('OCR could not read text in this image. Try a sharper scan or better lighting.');
-    return { text, pageCount: 1, method: 'Image OCR (Tesseract.js)' };
+    return { text, pageCount: 1, method: 'Image OCR (Tesseract.js)', headings: extractHeadings(text) };
   }
   throw new Error('Unsupported material. Upload PDF, DOCX, PPTX, JPG, or PNG.');
 }

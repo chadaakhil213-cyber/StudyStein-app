@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import JSZip from 'jszip';
+import { app } from '../dist/server/app.js';
 import { db, createDraftProject, nowIso } from '../dist/server/db.js';
 import { writeExport } from '../dist/server/exports.js';
 import { LessonSchema } from '../dist/server/types.js';
 
-const baseUrl = process.env.STUDYSTEIN_BASE_URL || 'http://127.0.0.1:3001';
 const lesson = LessonSchema.parse({
   title: 'Download verification lesson',
   overview: 'A small local fixture used to validate the production export route.',
@@ -22,6 +22,12 @@ const lesson = LessonSchema.parse({
   quiz: [{ question: 'What is checked?', choices: ['The PPTX package', 'A fake link'], answerIndex: 0, explanation: 'The route returns a real PPTX archive.' }],
   sources: [],
 });
+
+const server = await new Promise((resolve) => {
+  const s = app.listen(0, '127.0.0.1', () => resolve(s));
+});
+const addr = server.address();
+const baseUrl = `http://127.0.0.1:${addr.port}`;
 
 const projectId = createDraftProject(lesson.title);
 let exported;
@@ -42,4 +48,5 @@ try {
   if (exported?.path) await fs.rm(exported.path, { force: true });
   db.prepare('DELETE FROM projects WHERE id=?').run(projectId);
   db.close();
+  await new Promise((resolve) => server.close(resolve));
 }

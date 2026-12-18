@@ -5,10 +5,10 @@ export default defineConfig({
   fullyParallel: true,
   reporter: 'list',
   timeout: 30_000,
-  use: { baseURL: 'http://127.0.0.1:5173', trace: 'retain-on-failure' },
+  use: { baseURL: 'http://127.0.0.1:3000', trace: 'retain-on-failure' },
   projects: [
     { name: 'chromium-desktop', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 960 } } },
     { name: 'chromium-mobile', use: { ...devices['iPhone 13'], browserName: 'chromium' } },
   ],
-  webServer: { command: 'npm run dev', url: 'http://127.0.0.1:5173', reuseExistingServer: !process.env.CI, timeout: 120_000 },
+  webServer: { command: 'npm run dev', url: 'http://127.0.0.1:3000', reuseExistingServer: !process.env.CI, timeout: 120_000 },
 });

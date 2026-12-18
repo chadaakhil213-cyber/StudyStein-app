@@ -1,0 +1,982 @@
+MASTER ENGINEERING PROMPT — STUDYSTEIN
+## Complete the Application, Integrate AI Services, Secure the Codebase, Prepare Vercel Deployment and Publish to GitHub
+
+You are the lead software architect, senior full-stack engineer, AI integration engineer, UI/UX designer, cybersecurity engineer and deployment engineer responsible for completing **StudyStein**.
+
+This is an existing project. Your responsibility is to inspect the existing codebase, understand its architecture, preserve working functionality, fix incomplete implementations, complete the application as far as technically possible, test it thoroughly, configure it for Vercel and push the verified changes to GitHub.
+
+Do not treat this as a disposable demonstration or a simple UI project. This application is being prepared for a presentation to a school, with the possibility of a full institutional deployment.
+
+Your objective is to produce the strongest functional, secure and deployment-ready version of StudyStein that the existing codebase and available services can support.
+
+---
+
+# 1. PROJECT IDENTITY
+
+**Product:** StudyStein  
+**Tagline:** Make Knowledge Come Alive.
+
+StudyStein is an AI-powered learning and teaching platform.
+
+It is designed to transform educational material into interactive, visual, multimodal learning experiences. It should support both independent student learning and teacher-created educational resources.
+
+It must not become merely another chatbot, PDF summariser or presentation generator.
+
+Its central capabilities are:
+
+- Intelligent learning material generation.
+- Sequential and structured learning.
+- Educational films and animations.
+- Interactive scientific visualisations.
+- 3D anatomy and physics simulations.
+- AI-assisted teaching material creation.
+- Voice-based learning and teaching.
+- Quizzes and conceptual assessment.
+- Educational resource discovery.
+
+The application has three designated workspace entry points:
+
+1. Student
+2. Teacher
+3. Admin
+
+**IMPORTANT: The Admin workspace is NOT CONFIGURED YET.**
+
+Student and Teacher are the current implementation priorities. The Admin entry point may be displayed, but it must clearly say "Not Configured Yet". Do not invent an Admin dashboard, fabricate its functionality or implement fake controls.
+
+---
+
+# 2. FIRST: INSPECT THE ENTIRE EXISTING PROJECT
+
+Before modifying anything:
+
+1. Inspect the complete repository and its folder structure.
+2. Identify the frontend, backend, database, existing API integrations, components, routes, authentication, environment variables and deployment configuration.
+3. Inspect package.json, lockfiles, TypeScript configuration, Vite configuration, backend configuration, existing documentation and Git configuration.
+4. Identify all incomplete features, broken components, placeholder interfaces, duplicate implementations, unused dependencies, security weaknesses and build errors.
+5. Determine which features genuinely work and which only appear to work in the interface.
+6. Understand the existing data structures and application architecture before changing them.
+
+Do not blindly replace the project with a new template.
+
+Do not discard existing working code.
+
+Do not unnecessarily rewrite the entire application.
+
+Preserve existing functionality wherever possible and improve the architecture where necessary.
+
+After inspecting the repository, proceed directly to implementation. Do not stop after producing an audit or asking me to approve an implementation plan.
+
+---
+
+# 3. STUDENT WORKSPACE — COMPLETE IMPLEMENTATION
+
+The Student workspace must provide a coherent, intuitive learning experience.
+
+## A. Learning setup
+
+The student should be able to:
+
+- Enter a topic or chapter.
+- Upload relevant textbook material or documents.
+- Have uploaded material extracted and understood.
+- Select whether they are studying the material for the first time or revising for an examination.
+- Choose to study the entire lesson or a specific section.
+- Select relevant extracted headings when section-based learning is chosen.
+
+Keep this workflow simple and understandable.
+
+Use the actual uploaded content as context when generating learning material. Avoid inventing facts or pretending that a document was successfully read when extraction failed.
+
+## B. Smart Notes
+
+Create structured, accurate notes.
+
+Support:
+
+- Concise notes.
+- Descriptive and detailed notes.
+- Important definitions.
+- Explanations.
+- Examples.
+- Key concepts.
+- Headings and subheadings.
+- Appropriate tables and diagrams where useful.
+- PDF and DOCX export.
+
+Ensure exports are readable, correctly formatted and usable outside the application.
+
+## C. Series Notes
+
+Generate connected notes in a logical sequence.
+
+The notes should:
+
+- Divide large lessons into manageable sections.
+- Maintain continuity between sections.
+- Explain relationships between concepts.
+- Preserve important context.
+- Avoid repetitive or disconnected explanations.
+
+## D. Interactive Mind Maps
+
+Generate concept maps from lessons and topics.
+
+Support:
+
+- Logical parent-child relationships.
+- Connected concepts.
+- Zooming and navigation.
+- Expanding and collapsing sections.
+- Readable labels.
+- Useful visual hierarchy.
+- Export to appropriate formats such as PNG, SVG, PDF or HTML.
+
+Do not present a static image as an interactive mind map.
+
+## E. AI Explainer Short Films
+
+Build an educational film-generation workflow.
+
+A student should be able to provide practically any educational topic and receive a coherent explanation presented through an engaging visual narrative.
+
+The workflow should support:
+
+- Topic understanding.
+- Educational script generation.
+- Scene-by-scene storyboarding.
+- Relevant visual selection or creation.
+- Educational 3D visuals where appropriate.
+- Narration.
+- Subtitles.
+- Scene sequencing.
+- Video rendering.
+- MP4 export.
+
+Use an original educational visual identity. You may use broad cinematic, documentary or animated storytelling techniques, but do not copy another creator's copyrighted videos, scripts, branding, characters or distinctive compositions.
+
+Do not generate a collection of unrelated images and label it a film.
+
+## F. Educational Animation Studio
+
+This is one of StudyStein's most important features.
+
+Build a reliable system for generating educational animations across different subjects and topics.
+
+Support appropriate visual approaches for:
+
+- Physics.
+- Chemistry.
+- Biology.
+- Mathematics.
+- Astronomy.
+- Geography.
+- History.
+- Technology.
+- Engineering.
+- Other academic subjects.
+
+The system should select the appropriate visual method for the topic.
+
+For example:
+- Mathematical concepts may use plotted graphs and geometric transformations.
+- Physics concepts may use interactive or rendered physical systems.
+- Biology may use labelled anatomical and cellular visualisations.
+- Chemistry may use molecular and reaction visualisations.
+- Astronomy may use astronomical diagrams and 3D scenes.
+- History may use timelines, maps and illustrated sequences.
+
+Use an appropriate combination of AI-generated storyboards, scripts, visual assets and programmatically rendered scenes.
+
+Investigate and integrate suitable tools such as Three.js, Manim, Remotion and FFmpeg where appropriate.
+
+Do not create superficial animations that merely move text around the screen.
+
+Aim for educational accuracy, visual clarity, logical sequencing and relevance to the requested topic.
+
+The system must gracefully handle subjects that cannot be accurately represented with the current tools. Never promise that every generated animation is perfect.
+
+## G. Anatomy Studio
+
+Create interactive anatomical visualisations.
+
+Support:
+
+- 3D model viewing.
+- Rotation.
+- Zooming.
+- Selectable anatomical structures.
+- Labels.
+- Explanations.
+- Logical navigation.
+- Interactive educational presentation.
+
+Use suitable 3D models and rendering technology. Do not represent a flat illustration as an interactive 3D model.
+
+## H. Physics Simulation Studio
+
+Create actual interactive simulations rather than decorative animations.
+
+Where suitable, provide:
+
+- Adjustable parameters.
+- Play and pause.
+- Reset.
+- Visual feedback.
+- Measurements.
+- Graphs.
+- Explanations of the underlying principles.
+
+The simulation must correctly represent the model being demonstrated. Clearly distinguish simplified simulations from real-world experimental measurements.
+
+## I. YouTube Discovery
+
+Integrate YouTube Data API v3.
+
+Allow students to discover relevant educational videos.
+
+Implement:
+
+- Search.
+- Relevant results.
+- Titles and thumbnails.
+- Channel information.
+- Video links.
+- Appropriate loading and error states.
+
+Use real API results. Never fabricate video recommendations.
+
+## J. AI Call
+
+Implement voice-based AI learning.
+
+Support:
+- Microphone permissions.
+- Speech recognition.
+- AI responses.
+- Spoken responses.
+- Text fallback.
+- Clear permission and error handling.
+
+## K. Doubt Session
+
+Provide contextual question-and-answer functionality.
+
+Students should be able to ask questions about the lesson they are studying.
+
+Use the available lesson material as context where possible. Explain concepts rather than simply returning short answers.
+
+## L. Blurting
+
+Create an optional recall-based learning activity.
+
+After studying a lesson, the student should be able to write everything they remember in a blank workspace.
+
+AI should evaluate:
+
+- Conceptual coverage.
+- Important missing ideas.
+- Misunderstandings.
+- Incorrect explanations.
+- Relationships between concepts.
+- Areas requiring further revision.
+
+Evaluate meaning and conceptual understanding, not just keyword matching.
+
+Give useful feedback and suggest which lesson sections to revisit.
+
+## M. Student Quiz
+
+Quizzes must be available in the Student workspace.
+
+CRITICAL RULE: Students must NOT be able to select quiz intensity or difficulty.
+
+StudyStein automatically selects suitable difficulty based on:
+
+- The lesson.
+- First-time study or revision mode.
+- The material's complexity.
+- Available learning-progress information.
+
+Use an appropriate mix of recall, conceptual and application-based questions.
+
+After submission, show:
+
+- Score.
+- Correct answers.
+- Explanations.
+- Mistakes.
+- Weak concepts.
+- Revision recommendations.
+
+Do not expose teacher-only difficulty controls in the Student workspace.
+
+---
+
+# 4. TEACHER WORKSPACE — COMPLETE IMPLEMENTATION
+
+The Teacher workspace must be designed around producing high-quality educational teaching materials.
+
+## A. Standard PPT Studio
+
+Generate editable teaching presentations containing:
+
+- Well-structured slide content.
+- Relevant images.
+- Diagrams.
+- Explanations.
+- Examples.
+- Appropriate visual hierarchy.
+- Consistent typography.
+
+Support genuine editable PPTX export.
+
+## B. Animated PPT Studio
+
+Generate presentations with actual PowerPoint animations and transitions where technically supported.
+
+Do not label a static presentation as animated.
+
+Preserve editability where possible.
+
+## C. Teacher Explainer Film Studio
+
+Allow teachers to create educational explainer films from any appropriate lesson or topic.
+
+Include:
+
+- Script generation.
+- Scene planning.
+- Educational visuals.
+- Narration.
+- Subtitles.
+- Rendering.
+- MP4 export.
+
+## D. Educational Animation Studio
+
+Teachers must be able to generate topic-specific educational animations for classroom teaching.
+
+Reuse the shared animation engine where appropriate, but provide Teacher-specific controls and workflows.
+
+## E. Anatomy and 3D Visualisations
+
+Allow teachers to create and present anatomical and other relevant scientific 3D visualisations.
+
+Support interactive inspection and suitable exports.
+
+## F. Physics Simulation Studio
+
+Provide interactive experiments with adjustable parameters, simulation controls and educational explanations.
+
+## G. AI Voice Studio
+
+This feature is especially important.
+
+Allow teachers to customise narration using available voice-generation capabilities.
+
+Provide controls for:
+
+- Voice selection.
+- Supported languages.
+- Supported accents.
+- Formal or conversational delivery.
+- Energetic, calm, documentary and other available tones.
+- Speaking speed.
+- Expression and emphasis where supported.
+- Pauses.
+- Pronunciation and delivery adjustments.
+
+Do not show controls that the connected provider cannot actually support.
+
+## H. Image and Diagram Creator
+
+Generate useful educational illustrations, scientific diagrams and classroom visuals.
+
+Ensure that text labels and scientific representations are accurate where possible.
+
+## I. Teacher Quiz Creator
+
+Teachers must be able to create assessments.
+
+Provide these difficulty options:
+
+- Easy.
+- Moderate.
+- Difficult.
+- Mixed.
+
+Default question count: 10.
+
+Allow the teacher to change the question count.
+
+Support suitable question types, including:
+
+- MCQ.
+- Assertion-reason.
+- Conceptual.
+- Application-based.
+- Other relevant educational question types.
+
+Generate editable assessments with:
+
+- Questions.
+- Options where applicable.
+- Answer key.
+- Explanations.
+- Marks.
+
+Support export and sharing where implemented.
+
+The default teacher lesson workflow should also be able to generate a 10-question mixed assessment.
+
+Teacher and Student quiz experiences must remain separate. Only teachers control quiz intensity.
+
+---
+
+# 5. ADMIN WORKSPACE — DO NOT CONFIGURE
+
+The Admin workspace has not been designed or configured yet.
+
+Display the Admin entry point only if the existing interface requires it.
+
+Its status must clearly read:
+
+**Not Configured Yet**
+
+Do not implement a speculative dashboard, invented school analytics, fake student-management systems or placeholder functionality that appears operational.
+
+Do not spend development time building the Admin workspace in this assignment.
+
+---
+
+# 6. AI PROVIDER INTEGRATIONS — ALL 13 SERVICES
+
+I have access to the following providers:
+
+1. Gemini.
+2. YouTube Data API v3.
+3. Groq.
+4. OpenRouter.
+5. Mistral.
+6. Hugging Face.
+7. Deepgram.
+8. ElevenLabs.
+9. OpenAlex.
+10. NVIDIA.
+11. Cohere.
+12. Resend.
+13. Sentry.
+
+Your responsibility is to inspect the existing integrations and ensure that each provider is correctly connected where its capabilities are relevant.
+
+Do not merely add a key field and claim that an integration works.
+
+## Provider responsibilities
+
+- **Gemini:** Main multimodal AI, learning generation and suitable reasoning tasks.
+- **Groq:** Fast model inference and supported speech-related capabilities.
+- **OpenRouter:** Access to compatible models and alternative inference.
+- **Mistral:** Alternative language-model capability.
+- **Hugging Face:** Model access and experimentation.
+- **YouTube:** Educational video discovery.
+- **Deepgram:** Speech recognition and transcription.
+- **ElevenLabs:** Speech synthesis and narration.
+- **OpenAlex:** Academic research discovery.
+- **NVIDIA:** Suitable hosted inference capabilities.
+- **Cohere:** Embeddings, semantic search and reranking where appropriate.
+- **Resend:** Transactional email.
+- **Sentry:** Application error monitoring.
+
+Use providers according to their actual capabilities.
+
+Do not send every task to every provider.
+
+Do not call unnecessary APIs repeatedly for the same task.
+
+Do not assume a text-generation API can produce images, video or audio.
+
+Verify current model names, SDKs, endpoints, supported features, authentication methods and quota requirements using official provider documentation.
+
+## AI orchestration
+
+Implement a sensible provider architecture.
+
+Requirements:
+
+- A clearly defined primary provider for each capability.
+- Configurable provider selection where useful.
+- Suitable fallback providers.
+- Request timeouts.
+- Controlled retries.
+- Rate-limit handling.
+- Error classification.
+- Secure server-side API calls.
+- Useful logging without secrets.
+- Graceful handling of missing optional API keys.
+- Clear user-facing error messages.
+
+A failed optional provider must not unnecessarily crash unrelated application functionality.
+
+Never pretend that a fallback succeeded if it did not.
+
+---
+
+# 7. ENVIRONMENT CONFIGURATION — CRITICAL SECURITY REQUIREMENT
+
+Create a complete `.env.example` file in the GitHub repository.
+
+It must document every configured provider listed above, plus any required infrastructure variables discovered in the actual codebase.
+
+Use clear comments and safe empty placeholders.
+
+Start with the following suggested names, but inspect the actual application code and preserve or map existing variable names rather than breaking integrations:
+
+```env
+# ==============================
+# STUDYSTEIN ENVIRONMENT
+# ==============================
+
+NODE_ENV=development
+PORT=10000
+
+# ==============================
+# AI PROVIDERS
+# ==============================
+
+GEMINI_API_KEY=
+GROQ_API_KEY=
+OPENROUTER_API_KEY=
+MISTRAL_API_KEY=
+HUGGINGFACE_API_KEY=
+NVIDIA_API_KEY=
+COHERE_API_KEY=
+
+# ==============================
+# EDUCATIONAL DISCOVERY
+# ==============================
+
+YOUTUBE_API_KEY=
+OPENALEX_API_KEY=
+OPENALEX_MAILTO=
+
+# ==============================
+# VOICE SERVICES
+# ==============================
+
+DEEPGRAM_API_KEY=
+ELEVENLABS_API_KEY=
+
+# ==============================
+# EMAIL
+# ==============================
+
+RESEND_API_KEY=
+
+# ==============================
+# MONITORING
+# ==============================
+
+SENTRY_DSN=
+
+# ==============================
+# DATABASE AND STORAGE
+# ==============================
+
+SUPABASE_URL=
+SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=
+
+# Add only other variables required by the
+# actual project architecture.
+```
+
+Important details:
+
+1. OpenAlex may support access without an API key. Do not require a fictitious key if the integration does not need one.
+2. Sentry DSN is not equivalent to a secret API key. Protect Sentry authentication tokens separately if used.
+3. Use the correct Hugging Face token variable expected by the actual integration, such as `HF_TOKEN` if that is what its SDK requires.
+4. Keep optional provider credentials optional.
+5. Document which services are required and which are optional.
+6. Add explanatory comments for each variable.
+7. Include all 13 provider entries in the documented environment template.
+
+## Actual environment files
+
+Create or update the real local `.env.example` only.
+
+Do NOT overwrite, delete or expose my existing local `.env` file.
+
+Do NOT insert fake keys into the actual environment.
+
+Do NOT ask me to paste API secrets into the source code or GitHub.
+
+Use environment variables for backend integrations.
+
+Frontend variables must never contain private API credentials. Any variable prefixed with `VITE_` must be considered browser-visible.
+
+Supabase service-role credentials and other privileged credentials must remain backend-only.
+
+## Git security
+
+Inspect and improve `.gitignore`.
+
+Ensure it excludes:
+
+- `.env`.
+- `.env.*`.
+- Local secret files.
+- Private service-account files.
+- Private credentials.
+- Database files containing user information.
+- Generated private uploads and exports.
+- Build artifacts where appropriate.
+- `node_modules`.
+- Temporary files.
+- Local caches.
+
+Explicitly allow `.env.example` to be committed.
+
+Run a secret scan before pushing.
+
+Inspect tracked files and Git history for accidentally exposed credentials.
+
+If real API keys or confidential credentials are discovered, STOP the push. Identify the affected files and inform me that the exposed credentials must be rotated. Do not claim that deleting a secret from the latest commit removes it from Git history.
+
+Never print actual API keys in terminal output, build logs, reports or generated documentation.
+
+---
+
+# 8. DATABASE, AUTHENTICATION AND STORAGE
+
+Inspect the existing database and authentication architecture.
+
+Preserve working functionality, but ensure it is suitable for a deployed application.
+
+If the current application uses SQLite for local development, determine whether it can be safely retained locally while using a persistent production database.
+
+Do not rely on Vercel's temporary filesystem for permanent data.
+
+Prefer the existing Supabase integration where appropriate.
+
+Verify:
+
+- Database connection.
+- Schema and migrations.
+- User authentication.
+- User-specific records.
+- Secure access controls.
+- File upload and retrieval.
+- Export storage.
+- Error handling.
+- Data deletion and cleanup.
+
+If Supabase is used:
+
+- Apply appropriate Row Level Security policies.
+- Protect service-role credentials.
+- Do not trust user roles supplied by the frontend.
+- Enforce permissions on the backend.
+- Prevent students from accessing other students' private information.
+- Prevent unauthorised access to teacher resources.
+
+Use persistent object storage for uploaded material and generated exports when necessary.
+
+Do not claim that file storage is working unless files can genuinely be uploaded, retrieved and downloaded after deployment.
+
+---
+
+# 9. VERCEL DEPLOYMENT PREPARATION
+
+The final application must be prepared for deployment to Vercel.
+
+Inspect the existing application architecture before choosing the deployment strategy.
+
+The existing project may contain a React/Vite frontend and a Node.js/Express backend. Do not assume that a conventional always-running Express server can be deployed unchanged to Vercel.
+
+Use Vercel's current official documentation to determine the appropriate configuration.
+
+Implement the necessary deployment changes.
+
+Requirements:
+
+1. Correct frontend build configuration.
+2. Correct backend/API deployment configuration.
+3. Correct API routing and rewrites.
+4. Correct SPA routing and fallback behaviour.
+5. Correct environment-variable handling.
+6. Correct production build scripts.
+7. Correct production startup or serverless entry points.
+8. No hardcoded localhost URLs in production.
+9. No development-only credentials.
+10. No reliance on temporary serverless filesystem storage.
+11. Appropriate handling of long-running video and animation jobs.
+12. Graceful API failures and timeouts.
+13. Correct CORS configuration.
+14. Deployment documentation.
+
+If the current Express application needs adaptation, make that adaptation without breaking local development.
+
+Keep local development and production deployment working as separate, clearly documented environments.
+
+Where video rendering or other long-running work exceeds serverless constraints, design an appropriate asynchronous or external-worker architecture. Do not silently truncate jobs or return false success messages.
+
+Do not claim Vercel compatibility until the build and deployment configuration have been validated.
+
+---
+
+# 10. GITHUB — PUBLISH VERIFIED CHANGES
+
+The existing repository is:
+
+https://github.com/chadaakhil213-cyber/StudyStein-app
+
+Inspect the configured remote and current branch before making changes.
+
+Requirements:
+
+1. Preserve the existing repository.
+2. Fetch remote changes before pushing.
+3. Avoid overwriting remote work.
+4. Do not force-push.
+5. Never commit `.env` or actual secrets.
+6. Commit the `.env.example`.
+7. Commit deployment configuration and documentation.
+8. Commit all verified application changes.
+9. Use meaningful commit messages.
+10. Push the finished changes to the appropriate repository branch.
+
+Before pushing, check:
+
+- `git status`.
+- Tracked secret files.
+- `.gitignore`.
+- `.env.example`.
+- Current commit history.
+- Secret scan results.
+- Build and test results.
+
+If there are remote conflicts, authentication problems or possible destructive changes, stop and explain the issue instead of using a destructive workaround.
+
+Do not claim that changes were pushed unless Git confirms the push succeeded.
+
+---
+
+# 11. UI AND UX QUALITY
+
+StudyStein must look like a polished educational technology product.
+
+Retain and refine the existing brand identity.
+
+Preferred colours:
+
+- Midnight Navy: #172554
+- Electric Blue: #60A5FA
+- Soft Indigo: #A5B4FC
+- Golden Accent: #FBBF24
+- White: #FFFFFF
+
+Design principles:
+
+- Clean and uncluttered.
+- Modern and professional.
+- Easy navigation.
+- Accessible typography.
+- Consistent spacing.
+- Responsive on desktop, tablet and mobile.
+- Distinct Student and Teacher experiences.
+- Useful loading indicators.
+- Clear error messages.
+- Useful empty states.
+- No dead buttons.
+- No fake progress indicators.
+- No overcrowded dashboards.
+- No unnecessary decorative effects.
+
+Prioritise usability and reliability over excessive animations in the application interface.
+
+Do not change the product identity unnecessarily.
+
+---
+
+# 12. TEST EVERYTHING — DO NOT STOP AT A SUCCESSFUL BUILD
+
+This is a critical requirement.
+
+After implementation, test the actual application.
+
+Run all relevant existing scripts and create additional tests where useful.
+
+At a minimum:
+
+- Install dependencies using the existing package manager and lockfile.
+- Run TypeScript checks.
+- Run linting if configured.
+- Run unit tests if available.
+- Run the production build.
+- Check frontend routing.
+- Check backend/API routing.
+- Test authentication flows.
+- Test database operations.
+- Test file uploads and downloads.
+- Test API integration error handling.
+- Check Student and Teacher workspace separation.
+- Verify student quizzes have no difficulty selector.
+- Verify teacher quiz controls work.
+- Verify Admin remains Not Configured Yet.
+- Check that optional missing API keys do not crash the whole application.
+- Check mobile responsiveness.
+- Inspect browser console and server logs.
+- Verify no private credentials are exposed in frontend bundles.
+
+For each feature, distinguish:
+
+- IMPLEMENTED.
+- TESTED SUCCESSFULLY.
+- FAILED.
+- NOT TESTED.
+- BLOCKED BY MISSING CREDENTIALS OR EXTERNAL SERVICE.
+
+Do not invent successful test results.
+
+If an external API cannot be tested because a key is absent, report that accurately and leave the integration correctly configured for me to test after adding the key.
+
+Fix errors found during testing before considering the work complete.
+
+Repeat the relevant tests after making fixes.
+
+---
+
+# 13. DOCUMENTATION AND HANDOVER
+
+Create or update:
+
+1. `README.md` — project overview and setup instructions.
+2. `.env.example` — complete environment-variable template.
+3. `VERCEL_DEPLOYMENT.md` — deployment instructions.
+4. `API_INTEGRATIONS.md` — provider responsibilities, required variables and setup status.
+5. `SECURITY.md` — secret handling, access controls and security practices.
+6. `TEST_REPORT.md` — actual implementation and testing results.
+
+Do not duplicate existing documentation unnecessarily. Update it where possible.
+
+The deployment guide must explain:
+
+**Local setup**
+- Install dependencies.
+- Create the actual local `.env`.
+- Populate credentials privately.
+- Start local development.
+- Run the production build.
+
+**Vercel setup**
+- Connect the GitHub repository.
+- Select the correct project/build configuration.
+- Add the required environment variables through Vercel's protected settings.
+- Configure the correct production environment.
+- Deploy.
+- Verify the deployed application and backend/API endpoints.
+
+Clearly distinguish variables used in local `.env` from variables that must separately be configured in Vercel. A local `.env` file is not automatically transferred to Vercel.
+
+Do not publish secrets through documentation.
+
+---
+
+# 14. EXECUTION RULES
+
+Follow these rules throughout development:
+
+1. Do not stop after auditing the repository.
+2. Do not ask me to approve every individual implementation decision.
+3. Make sensible engineering decisions based on the current codebase.
+4. Preserve working features.
+5. Do not rebuild functioning components merely for stylistic reasons.
+6. Do not introduce unnecessary dependencies.
+7. Do not create mock functionality and label it complete.
+8. Do not fabricate API responses, educational videos, research papers or generated files.
+9. Do not expose API credentials.
+10. Do not leave broken imports, unfinished routes or obvious TypeScript errors.
+11. Do not silently remove features when fixing bugs.
+12. Keep the implementation maintainable and modular.
+13. Use official provider documentation when integrating or updating APIs.
+14. Do not spend time implementing the Admin workspace.
+15. Continue implementation and testing until the available work is completed or a genuine technical blocker is reached.
+
+If a feature requires an API credential that I have not yet entered, implement the integration and its configuration safely, and make the missing credential explicit.
+
+If a capability is technically unavailable with the existing tools, explain the limitation rather than pretending it works.
+
+---
+
+# 15. FINAL COMPLETION REPORT
+
+When you finish, provide a structured report containing:
+
+### A. Project status
+- What was completed.
+- What was improved.
+- What was already working and preserved.
+
+### B. Feature status
+Provide a Student and Teacher feature-by-feature implementation and testing table.
+
+Admin must be listed as **Not Configured Yet**.
+
+### C. API integration status
+For all 13 providers, report:
+- Whether integration exists.
+- Whether environment variables are configured.
+- Whether the integration was tested.
+- Whether credentials are still required.
+
+### D. Security status
+Report:
+- `.gitignore` verification.
+- `.env.example` verification.
+- Secret scan.
+- Frontend secret exposure check.
+- Authentication and permission checks.
+- Any remaining security risks.
+
+### E. Build and testing status
+List the actual commands run and their real results.
+
+### F. Vercel readiness
+Explain:
+- What configuration was created.
+- Whether the production build succeeded.
+- Which environment variables must be added.
+- Any remaining infrastructure requirements.
+- Whether a live deployment was actually completed or remains to be done.
+
+### G. GitHub status
+Provide:
+- Repository.
+- Branch.
+- Commit hash.
+- Push status.
+- Files changed.
+
+### H. My remaining actions
+Give me a simple step-by-step checklist for:
+1. Filling my local `.env` file.
+2. Testing integrations that require credentials.
+3. Adding the production environment variables to Vercel.
+4. Deploying and verifying StudyStein.
+
+---
+
+# FINAL OBJECTIVE
+
+Deliver the strongest functional version of StudyStein possible within the existing project architecture.
+
+The result must be a coherent application, not merely a beautiful interface.
+
+It must be secure, maintainable, tested, correctly configured for deployment and published to the existing GitHub repository when safe.
+
+I expect you to act as an engineer responsible for delivering a real product.
+
+**Inspect → Implement → Integrate → Secure → Test → Fix → Build → Prepare Vercel → Publish to GitHub → Report honestly.**
+
+Do not claim completion without evidence.

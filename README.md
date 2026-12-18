@@ -1,48 +1,53 @@
 # StudyStein
 
-**Make Knowledge Come Alive.** StudyStein is a local-first educational content studio for teachers of Grades 7–12. This is the Windows React + TypeScript + Express + SQLite application, not a mockup.
+**Make Knowledge Come Alive.** StudyStein is a full-stack educational content studio and interactive learning platform featuring dedicated **Teacher**, **Student**, and **Admin** workspaces, backed by Express/TypeScript APIs, optional Supabase PostgreSQL/Auth/Storage, and multi-provider AI orchestration prepared for Vercel deployment and local Node development.
 
-## Current milestone
+## Workspaces
 
-The local workspace supports topic-only, uploaded-material-only, topic-plus-material, and pasted-text workflows; lesson preview/editing; project and export lists; and a grounded tutor interface. The server includes Gemini/Groq/OpenRouter adapters with fallback and structured-output validation, plus official YouTube Data API v3 search. Real export pipelines cover editable PPTX, native-animation PPTX, PDF, DOCX, scene-rendered MP4, and a self-contained interactive HTML ZIP. Export files are validated before a download link is offered. API keys are read by the local server only.
+### Teacher Workspace
+- **Lesson & PPT Studio**: Create structured lessons from topic, uploaded materials (PDF, DOCX, PPTX, JPG/PNG OCR), or pasted text; edit slides/overview inline; ask the grounded tutor; and export real **Editable PPTX**, **Animated PPTX** (native Open XML entrance/transition tags), **PDF**, **DOCX**, **MP4** (locally or via `RENDER_WORKER_URL`), and **Interactive HTML ZIP**.
+- **Teacher Quiz & Assessment Creator**: Configure difficulty (`Easy`, `Moderate`, `Difficult`, `Mixed`), question count (default `10`, editable `1–30`), and question types (`MCQ`, `Assertion-Reason`, `Conceptual`, `Application`, `Short Answer`) with full answer keys, marking points, PDF/DOCX export, and optional Resend email sharing.
+- **AI Voice Studio**: Adapts dynamically to connected capabilities — ElevenLabs (accent/voice selection, stability, expressiveness, speed, MP3 download) when configured, or browser Web Speech API controls + `[pause Xs]` parsing when offline.
+- **Diagrams & Visuals**: Generates cleanly labelled educational SVG diagrams (SVG + PNG downloads).
+- **Explainer Animations, 3D Anatomy (Three.js), & Physics Sim Lab**: Classroom-ready visual studios.
 
-AI generation, tutoring, and YouTube search require provider keys configured on this device. Until then, the API returns an explicit configuration error instead of placeholder content. No live provider keys were available during the verified test run. See `DEVELOPMENT_STATUS.md` for exact test results and unfinished features.
+### Student Workspace
+- **Study Modes & Section Scope**: Supports **First-time learning** vs **Exam revision**, and **Entire lesson** vs **Specific section(s)** extracted automatically from uploaded textbook headings.
+- **Smart & Sequential Series Notes**: Structured summaries, definitions, worked examples, comparison tables, sequential series notes with continuity bridges, and PDF/DOCX export.
+- **Interactive Mind Map Studio**: Zoomable, pannable, collapsible SVG hierarchy tree with node inspector and SVG/PNG/HTML export.
+- **Educational Animations Studio**: Subject-aware Canvas 2D schematic animations (`Physics`, `Chemistry`, `Biology`, `Mathematics`, `Astronomy`, `History`, `Geography`, `Engineering`, `Technology`, `General`), live subtitles, optional narration, and WebM recording export.
+- **3D Anatomy & Science Studio**: Interactive Three.js WebGL models (**Human Heart**, **Human Brain**, **Eukaryotic Cell**, **Respiratory Lungs**) with raycasted clicking, exploded view slider, cardiac/breathing animation, and PNG snapshot export.
+- **Physics Simulation Lab**: Real-time numerical RK4 Pendulum, Drag/Ideal Projectile, Wave Superposition, and Verlet Planetary Orbit simulations with live plots and model boundary notes.
+- **Video & Research Discovery**: Official YouTube Data API v3 search and OpenAlex scholarly papers search.
+- **AI Call & Doubt Session**: Voice push-to-talk (Deepgram / Groq Whisper STT -> Tutor -> ElevenLabs/Browser TTS) with full text fallback.
+- **Blurting Active Recall**: Evaluates student memory dumps for conceptual coverage, missing ideas, misconceptions, and revision targets.
+- **Adaptive Student Knowledge Quiz**: Difficulty is derived strictly server-side from study mode, material complexity, and recent quiz accuracy (no manual student difficulty selector in UI or API).
 
-## Windows setup
+### Admin Workspace
+- Intentionally renders **"Not Configured Yet"** with no placeholder metrics or fake controls.
 
-Requirements: Node.js 20+ (this workspace was validated with Node 24), npm, and a modern browser. FFmpeg is bundled as a project dependency for the short-film pipeline.
+## Local Development
 
-```powershell
-cd C:\Users\akcha\OneDrive\Attachments\Desktop\StudyStein
-Copy-Item .env.example .env
-# Edit .env locally; never paste API keys into chat or commit .env.
-npm.cmd install
-npm.cmd run dev
+```bash
+cp .env.example .env
+# Populate needed server-side keys in .env
+npm install
+npm run dev
 ```
 
-Open <http://127.0.0.1:5173>. The Express API listens on `127.0.0.1:3001`; the Vite server proxies `/api`. `npm.cmd run build` creates the client and server outputs, and `npm.cmd start` runs the built local app. The scripts `npm.cmd test` (Vitest), `npm.cmd run test:e2e` (Playwright), `npm.cmd run test:download` (production HTTP download), and `npm.cmd run typecheck` are separate. The first E2E run may need `npm.cmd exec -- playwright install chromium`.
+Open `http://127.0.0.1:3000`. The unified server builds and serves both the React SPA and `/api/*`.
 
-## Data and privacy
+## Verification Scripts
 
-Projects are stored in `data/studystein.sqlite`; uploaded documents and generated files are stored under `storage/`. These paths, `node_modules`, build output, and browser test artifacts are ignored by Git. The app binds to loopback, caps uploads at 20 MB per file by default, verifies file signatures, uses generated storage names, rate-limits APIs, applies security headers, and serves downloads by opaque export ID. Local mode is single-user and has no authentication or multi-user access controls.
+- `npm run lint` / `npm run typecheck`: TypeScript checks for both server and client.
+- `npm test`: Runs Vitest backend, extraction, AI fallback, and export tests.
+- `npm run test:download`: Runs compiled server export + HTTP PPTX archive validation.
+- `npm run build:vercel`: Builds the static Vite client for Vercel (`dist/client`).
+- `npm run test:e2e`: Runs Playwright desktop + mobile suites (`e2e/studio.spec.ts`, requires Chromium installed).
 
-The optional PWA caches only the local interface shell. API responses, uploads, and exports are excluded from service-worker caching. Do not expose the development server on a public interface without adding authentication, TLS, and deployment hardening.
+## Additional Guides
 
-## Exports
-
-- **PPTX:** editable slide text and structured lesson content with generated vector diagrams.
-- **Animated PPTX:** native Open XML fade entrance effects and transitions. Playback in Microsoft PowerPoint or LibreOffice remains to be verified.
-- **PDF/DOCX:** downloadable handouts.
-- **MP4:** a genuinely rendered and FFmpeg-validated, caption-led film built from lesson scenes; narration audio is not included in this milestone.
-- **Interactive ZIP:** self-contained HTML, lesson data, scene navigation, a knowledge check, and optional browser speech synthesis; it does not embed an MP4.
-
-PDF, DOCX, and PPTX files are extracted locally. Image OCR and scanned-PDF OCR use Tesseract.js; English recognition data may download on first use. Scanned-PDF processing is limited to the first 12 pages when text extraction is unavailable.
-
-## Documentation
-
-- `SETUP_GUIDE.md` — Windows installation and runbook.
-- `API_CONFIGURATION.md` — providers and server-side keys.
-- `ARCHITECTURE.md` — modules, data, and local security boundaries.
-- `SECURITY.md` — threat model and handling rules.
-- `DEVELOPMENT_STATUS.md` — implemented, tested, and unfinished work.
-- `docs/skill-review.md` — selective VoltAgent skill-source review and Manus compatibility decisions.
+- `VERCEL_DEPLOYMENT.md` — Vercel serverless architecture, environment variables, and MP4 worker note.
+- `API_INTEGRATIONS.md` — Details for all 13 provider integrations and fallback behavior.
+- `SECURITY.md` — Security boundaries, RLS policies, and secret-handling rules.
+- `TEST_REPORT.md` — Exact observed build, unit, integration, and browser test status.

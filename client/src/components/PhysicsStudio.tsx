@@ -1,0 +1,436 @@
+import { useEffect, useRef, useState } from 'react';
+import { Pause, Play, RotateCcw } from 'lucide-react';
+
+type SimId = 'pendulum' | 'projectile' | 'wave' | 'orbit';
+
+export function PhysicsStudio() {
+  const [simId, setSimId] = useState<SimId>('pendulum');
+  const [running, setRunning] = useState(true);
+
+  // Adjustable parameters
+  const [lengthM, setLengthM] = useState(1.6);
+  const [gravity, setGravity] = useState(9.81);
+  const [initAngleDeg, setInitAngleDeg] = useState(32);
+
+  const [speedV0, setSpeedV0] = useState(26);
+  const [launchAngleDeg, setLaunchAngleDeg] = useState(48);
+  const [airDrag, setAirDrag] = useState(false);
+
+  const [freq1, setFreq1] = useState(2.0);
+  const [freq2, setFreq2] = useState(2.5);
+  const [amp, setAmp] = useState(1.0);
+
+  const [orbitVel, setOrbitVel] = useState(1.05);
+
+  const [telemetry, setTelemetry] = useState<Record<string, string>>({});
+
+  const simCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const graphCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stateRef = useRef({
+    t: 0,
+    theta: (32 * Math.PI) / 180,
+    omega: 0,
+    px: 0,
+    py: 0,
+    vx: 0,
+    vy: 0,
+    trail: [] as Array<{ x: number; y: number }>,
+    ox: 1.5,
+    oy: 0,
+    ovx: 0,
+    ovy: 1.05,
+    otrail: [] as Array<{ x: number; y: number }>,
+    history: [] as Array<{ t: number; v1: number; v2: number }>,
+  });
+
+  const resetSim = () => {
+    const theta0 = (initAngleDeg * Math.PI) / 180;
+    const rad = (launchAngleDeg * Math.PI) / 180;
+    stateRef.current = {
+      t: 0,
+      theta: theta0,
+      omega: 0,
+      px: 0,
+      py: 0,
+      vx: speedV0 * Math.cos(rad),
+      vy: speedV0 * Math.sin(rad),
+      trail: [{ x: 0, y: 0 }],
+      ox: 1.5,
+      oy: 0,
+      ovx: 0,
+      ovy: orbitVel,
+      otrail: [],
+      history: [],
+    };
+  };
+
+  useEffect(() => {
+    resetSim();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [simId, initAngleDeg, speedV0, launchAngleDeg, orbitVel]);
+
+  useEffect(() => {
+    let raf = 0;
+    let last = performance.now();
+
+    const step = (now: number) => {
+      const dt = Math.min(0.032, (now - last) / 1000);
+      last = now;
+      const st = stateRef.current;
+
+      if (running) {
+        if (simId === 'pendulum') {
+          // RK4 step for nonlinear pendulum: d²θ/dt² = -(g/L) sin(θ)
+          const f = (th: number) => -(gravity / lengthM) * Math.sin(th);
+          const k1t = st.omega;
+          const k1w = f(st.theta);
+          const k2t = st.omega + 0.5 * dt * k1w;
+          const k2w = f(st.theta + 0.5 * dt * k1t);
+          const k3t = st.omega + 0.5 * dt * k2w;
+          const k3w = f(st.theta + 0.5 * dt * k2t);
+          const k4t = st.omega + dt * k3w;
+          const k4w = f(st.theta + dt * k3t);
+          st.theta += (dt / 6) * (k1t + 2 * k2t + 2 * k3t + k4t);
+          st.omega += (dt / 6) * (k1w + 2 * k2w + 2 * k3w + k4w);
+          st.t += dt;
+          const ke = 0.5 * (lengthM * st.omega) ** 2;
+          const pe = gravity * lengthM * (1 - Math.cos(st.theta));
+          st.history.push({ t: st.t, v1: ke, v2: pe });
+          if (st.history.length > 180) st.history.shift();
+          setTelemetry({
+            'Time': `${st.t.toFixed(2)} s`,
+            'Angle θ': `${((st.theta * 180) / Math.PI).toFixed(1)}°`,
+            'Angular Vel ω': `${st.omega.toFixed(2)} rad/s`,
+            'Small-Angle Period': `${(2 * Math.PI * Math.sqrt(lengthM / gravity)).toFixed(2)} s`,
+          });
+        } else if (simId === 'projectile') {
+          if (st.py >= 0 || st.t === 0) {
+            const drag = airDrag ? 0.018 : 0;
+            const speed = Math.hypot(st.vx, st.vy);
+            const ax = -drag * speed * st.vx;
+            const ay = -gravity - drag * speed * st.vy;
+            st.vx += ax * dt;
+            st.vy += ay * dt;
+            st.px += st.vx * dt;
+            st.py += st.vy * dt;
+            if (st.py < 0) st.py = 0;
+            st.t += dt;
+            st.trail.push({ x: st.px, y: st.py });
+            st.history.push({ t: st.t, v1: st.py, v2: Math.hypot(st.vx, st.vy) });
+            if (st.history.length > 180) st.history.shift();
+          }
+          setTelemetry({
+            'Flight Time': `${st.t.toFixed(2)} s`,
+            'Range (x)': `${st.px.toFixed(2)} m`,
+            'Altitude (y)': `${st.py.toFixed(2)} m`,
+            'Speed': `${Math.hypot(st.vx, st.vy).toFixed(2)} m/s`,
+          });
+        } else if (simId === 'wave') {
+          st.t += dt;
+          setTelemetry({
+            'Wave 1 Freq': `${freq1.toFixed(1)} Hz`,
+            'Wave 2 Freq': `${freq2.toFixed(1)} Hz`,
+            'Beat Freq |f1-f2|': `${Math.abs(freq1 - freq2).toFixed(2)} Hz`,
+            'Amplitude': `${amp.toFixed(1)} units`,
+          });
+        } else if (simId === 'orbit') {
+          // Velocity Verlet for central 1/r^2 gravity (GM = 2.0)
+          const GM = 2.0;
+          const r = Math.max(0.35, Math.hypot(st.ox, st.oy));
+          const ax = (-GM * st.ox) / (r * r * r);
+          const ay = (-GM * st.oy) / (r * r * r);
+          const nx = st.ox + st.ovx * dt + 0.5 * ax * dt * dt;
+          const ny = st.oy + st.ovy * dt + 0.5 * ay * dt * dt;
+          const nr = Math.max(0.35, Math.hypot(nx, ny));
+          const nax = (-GM * nx) / (nr * nr * nr);
+          const nay = (-GM * ny) / (nr * nr * nr);
+          st.ovx += 0.5 * (ax + nax) * dt;
+          st.ovy += 0.5 * (ay + nay) * dt;
+          st.ox = nx;
+          st.oy = ny;
+          st.t += dt;
+          st.otrail.push({ x: nx, y: ny });
+          if (st.otrail.length > 260) st.otrail.shift();
+          const speed = Math.hypot(st.ovx, st.ovy);
+          st.history.push({ t: st.t, v1: speed, v2: nr });
+          if (st.history.length > 180) st.history.shift();
+          setTelemetry({
+            'Orbital Radius r': `${nr.toFixed(2)} AU`,
+            'Orbital Speed v': `${speed.toFixed(2)} units/s`,
+            'Specific Energy': `${(0.5 * speed * speed - GM / nr).toFixed(2)}`,
+            'Elapsed': `${st.t.toFixed(1)} s`,
+          });
+        }
+      }
+
+      // Draw simulation canvas
+      const simC = simCanvasRef.current;
+      if (simC) {
+        const ctx = simC.getContext('2d');
+        if (ctx) {
+          const w = simC.width;
+          const h = simC.height;
+          ctx.clearRect(0, 0, w, h);
+          ctx.fillStyle = '#0f1b3d';
+          ctx.fillRect(0, 0, w, h);
+
+          // Subtle grid
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+          ctx.lineWidth = 1;
+          for (let gx = 40; gx < w; gx += 40) {
+            ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke();
+          }
+          for (let gy = 40; gy < h; gy += 40) {
+            ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
+          }
+
+          if (simId === 'pendulum') {
+            const pivotX = w / 2;
+            const pivotY = 48;
+            const pxLen = Math.min(210, 75 + lengthM * 48);
+            const bobX = pivotX + pxLen * Math.sin(st.theta);
+            const bobY = pivotY + pxLen * Math.cos(st.theta);
+
+            ctx.strokeStyle = '#93c5fd';
+            ctx.lineWidth = 3;
+            ctx.beginPath(); ctx.moveTo(pivotX, pivotY); ctx.lineTo(bobX, bobY); ctx.stroke();
+
+            ctx.fillStyle = '#a5b4fc';
+            ctx.beginPath(); ctx.arc(pivotX, pivotY, 6, 0, Math.PI * 2); ctx.fill();
+
+            ctx.fillStyle = '#fbbf24';
+            ctx.beginPath(); ctx.arc(bobX, bobY, 18, 0, Math.PI * 2); ctx.fill();
+          } else if (simId === 'projectile') {
+            const groundY = h - 36;
+            const scale = 4.8;
+            ctx.strokeStyle = '#334155';
+            ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.moveTo(20, groundY); ctx.lineTo(w - 20, groundY); ctx.stroke();
+
+            ctx.strokeStyle = '#60a5fa';
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            st.trail.forEach((pt, idx) => {
+              const cx = 42 + pt.x * scale;
+              const cy = groundY - pt.y * scale;
+              if (idx === 0) ctx.moveTo(cx, cy);
+              else ctx.lineTo(cx, cy);
+            });
+            ctx.stroke();
+
+            const bx = 42 + st.px * scale;
+            const by = groundY - st.py * scale;
+            ctx.fillStyle = '#fbbf24';
+            ctx.beginPath(); ctx.arc(bx, by, 8, 0, Math.PI * 2); ctx.fill();
+          } else if (simId === 'wave') {
+            const midY = h / 2;
+            ctx.strokeStyle = 'rgba(96, 165, 250, 0.45)';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            for (let x = 0; x < w; x += 2) {
+              const y = midY - amp * 32 * Math.sin(0.03 * x * freq1 - st.t * 4);
+              if (x === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+
+            ctx.strokeStyle = 'rgba(165, 180, 252, 0.45)';
+            ctx.beginPath();
+            for (let x = 0; x < w; x += 2) {
+              const y = midY - amp * 32 * Math.sin(0.03 * x * freq2 - st.t * 4);
+              if (x === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+
+            ctx.strokeStyle = '#fbbf24';
+            ctx.lineWidth = 2.8;
+            ctx.beginPath();
+            for (let x = 0; x < w; x += 2) {
+              const y = midY - amp * 32 * (Math.sin(0.03 * x * freq1 - st.t * 4) + Math.sin(0.03 * x * freq2 - st.t * 4));
+              if (x === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.stroke();
+          } else if (simId === 'orbit') {
+            const cx = w / 2;
+            const cy = h / 2;
+            const scale = 68;
+            ctx.strokeStyle = '#60a5fa';
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            st.otrail.forEach((pt, idx) => {
+              const x = cx + pt.x * scale;
+              const y = cy + pt.y * scale;
+              if (idx === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+
+            ctx.fillStyle = '#fbbf24';
+            ctx.beginPath(); ctx.arc(cx, cy, 16, 0, Math.PI * 2); ctx.fill();
+
+            ctx.fillStyle = '#93c5fd';
+            ctx.beginPath(); ctx.arc(cx + st.ox * scale, cy + st.oy * scale, 8, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+      }
+
+      // Draw live measurement graph
+      const gC = graphCanvasRef.current;
+      if (gC) {
+        const gctx = gC.getContext('2d');
+        if (gctx) {
+          const gw = gC.width;
+          const gh = gC.height;
+          gctx.clearRect(0, 0, gw, gh);
+          gctx.fillStyle = '#ffffff';
+          gctx.fillRect(0, 0, gw, gh);
+          gctx.strokeStyle = '#e2e8f0';
+          gctx.strokeRect(0, 0, gw, gh);
+
+          const hist = st.history;
+          if (hist.length > 1) {
+            const maxVal = Math.max(1, ...hist.flatMap(p => [Math.abs(p.v1), Math.abs(p.v2)]));
+            const plotLine = (key: 'v1' | 'v2', color: string) => {
+              gctx.strokeStyle = color;
+              gctx.lineWidth = 2;
+              gctx.beginPath();
+              hist.forEach((pt, i) => {
+                const x = (i / Math.max(hist.length - 1, 1)) * (gw - 24) + 12;
+                const y = gh - 16 - (Math.abs(pt[key]) / maxVal) * (gh - 34);
+                if (i === 0) gctx.moveTo(x, y);
+                else gctx.lineTo(x, y);
+              });
+              gctx.stroke();
+            };
+            plotLine('v1', '#2563eb');
+            plotLine('v2', '#f59e0b');
+          }
+        }
+      }
+
+      raf = requestAnimationFrame(step);
+    };
+
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [simId, running, lengthM, gravity, airDrag, freq1, freq2, amp]);
+
+  const descriptions: Record<SimId, { title: string; equation: string; note: string }> = {
+    pendulum: {
+      title: 'Nonlinear Simple Pendulum (RK4 Integration)',
+      equation: 'd²θ/dt² = -(g / L) sin(θ)',
+      note: 'Idealized model: assumes a massless rigid rod, point bob, and zero pivot friction or air resistance.',
+    },
+    projectile: {
+      title: '2D Projectile Kinematics & Drag',
+      equation: 'a_x = -k·|v|·v_x,  a_y = -g - k·|v|·v_y',
+      note: 'Idealized uniform gravity over flat ground; toggle Quadratic Air Drag to compare vacuum vs atmospheric trajectories.',
+    },
+    wave: {
+      title: 'Wave Superposition & Beats',
+      equation: 'y(x,t) = A sin(k₁x - ωt) + A sin(k₂x - ωt)',
+      note: 'Demonstrates linear wave interference; golden curve is the resultant superposition of the blue and indigo component waves.',
+    },
+    orbit: {
+      title: 'Keplerian Central-Force Orbit (Velocity Verlet)',
+      equation: 'a = -GM r / |r|³',
+      note: 'Two-body point-mass gravitational model with normalized units; energy drift stays bounded via symplectic Verlet integration.',
+    },
+  };
+
+  return (
+    <div style={{ display: 'grid', gap: '14px' }}>
+      <div className="panel" style={{ padding: '16px 18px', display: 'flex', flexWrap: 'wrap', gap: '10px', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div>
+          <span className="field-label">INTERACTIVE PHYSICS SIMULATION STUDIO</span>
+          <h2 style={{ margin: '4px 0 0', fontSize: '18px', color: '#172554' }}>{descriptions[simId].title}</h2>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+          {([
+            ['pendulum', 'Pendulum'],
+            ['projectile', 'Projectile Motion'],
+            ['wave', 'Wave Superposition'],
+            ['orbit', 'Orbital Gravity'],
+          ] as Array<[SimId, string]>).map(([id, label]) => (
+            <button key={id} type="button" className={simId === id ? 'primary-btn' : 'secondary-btn'} onClick={() => setSimId(id)}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="create-grid">
+        <section className="panel" style={{ padding: '16px' }}>
+          <canvas ref={simCanvasRef} width={640} height={360} style={{ width: '100%', height: 'auto', borderRadius: '10px', display: 'block' }} />
+          <div style={{ display: 'flex', gap: '8px', marginTop: '12px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button type="button" className="primary-btn" onClick={() => setRunning(r => !r)}>
+                {running ? <><Pause size={14} /> Pause</> : <><Play size={14} /> Play</>}
+              </button>
+              <button type="button" className="secondary-btn" onClick={resetSim}>
+                <RotateCcw size={14} /> Reset
+              </button>
+            </div>
+            <code style={{ fontSize: '11px', padding: '5px 8px', background: '#f1f5f9', borderRadius: '6px', color: '#172554' }}>
+              {descriptions[simId].equation}
+            </code>
+          </div>
+          <p style={{ margin: '10px 0 0', fontSize: '11px', color: '#64748b' }}>
+            <b>Model Boundary:</b> {descriptions[simId].note}
+          </p>
+        </section>
+
+        <aside style={{ display: 'grid', gap: '12px' }}>
+          <section className="panel" style={{ padding: '16px' }}>
+            <span className="field-label">ADJUSTABLE PARAMETERS</span>
+            <div style={{ display: 'grid', gap: '10px', marginTop: '10px', fontSize: '12px' }}>
+              {simId === 'pendulum' && (
+                <>
+                  <label>Length L: <b>{lengthM.toFixed(1)} m</b><input style={{ width: '100%' }} type="range" min={0.5} max={3.0} step={0.1} value={lengthM} onChange={e => setLengthM(Number(e.target.value))} /></label>
+                  <label>Gravity g: <b>{gravity.toFixed(2)} m/s²</b><input style={{ width: '100%' }} type="range" min={1.6} max={24.8} step={0.2} value={gravity} onChange={e => setGravity(Number(e.target.value))} /></label>
+                  <label>Initial Angle θ₀: <b>{initAngleDeg}°</b><input style={{ width: '100%' }} type="range" min={5} max={75} step={1} value={initAngleDeg} onChange={e => setInitAngleDeg(Number(e.target.value))} /></label>
+                </>
+              )}
+              {simId === 'projectile' && (
+                <>
+                  <label>Launch Speed v₀: <b>{speedV0} m/s</b><input style={{ width: '100%' }} type="range" min={10} max={45} step={1} value={speedV0} onChange={e => setSpeedV0(Number(e.target.value))} /></label>
+                  <label>Launch Angle θ: <b>{launchAngleDeg}°</b><input style={{ width: '100%' }} type="range" min={10} max={80} step={1} value={launchAngleDeg} onChange={e => setLaunchAngleDeg(Number(e.target.value))} /></label>
+                  <label>Gravity g: <b>{gravity.toFixed(2)} m/s²</b><input style={{ width: '100%' }} type="range" min={1.6} max={20} step={0.2} value={gravity} onChange={e => setGravity(Number(e.target.value))} /></label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><input type="checkbox" checked={airDrag} onChange={e => setAirDrag(e.target.checked)} /> Enable Quadratic Air Drag</label>
+                </>
+              )}
+              {simId === 'wave' && (
+                <>
+                  <label>Wave 1 Frequency: <b>{freq1.toFixed(1)} Hz</b><input style={{ width: '100%' }} type="range" min={0.5} max={5} step={0.1} value={freq1} onChange={e => setFreq1(Number(e.target.value))} /></label>
+                  <label>Wave 2 Frequency: <b>{freq2.toFixed(1)} Hz</b><input style={{ width: '100%' }} type="range" min={0.5} max={5} step={0.1} value={freq2} onChange={e => setFreq2(Number(e.target.value))} /></label>
+                  <label>Amplitude: <b>{amp.toFixed(1)}</b><input style={{ width: '100%' }} type="range" min={0.4} max={1.8} step={0.1} value={amp} onChange={e => setAmp(Number(e.target.value))} /></label>
+                </>
+              )}
+              {simId === 'orbit' && (
+                <label>Initial Tangential Speed: <b>{orbitVel.toFixed(2)}</b><input style={{ width: '100%' }} type="range" min={0.65} max={1.45} step={0.02} value={orbitVel} onChange={e => setOrbitVel(Number(e.target.value))} /></label>
+              )}
+            </div>
+          </section>
+
+          <section className="panel" style={{ padding: '16px' }}>
+            <span className="field-label">LIVE MEASUREMENTS & REAL-TIME GRAPH</span>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', margin: '10px 0' }}>
+              {Object.entries(telemetry).map(([k, v]) => (
+                <div key={k} style={{ padding: '8px 10px', borderRadius: '8px', background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                  <small style={{ display: 'block', color: '#64748b', fontSize: '9px' }}>{k}</small>
+                  <b style={{ fontSize: '13px', color: '#172554' }}>{v}</b>
+                </div>
+              ))}
+            </div>
+            <canvas ref={graphCanvasRef} width={360} height={130} style={{ width: '100%', height: 'auto', borderRadius: '8px', display: 'block' }} />
+            <small style={{ display: 'block', marginTop: '6px', color: '#64748b', fontSize: '10px' }}>
+              Blue & Gold traces track primary dynamic quantities (e.g., KE vs PE, altitude vs speed) over time.
+            </small>
+          </section>
+        </aside>
+      </div>
+    </div>
+  );
+}
