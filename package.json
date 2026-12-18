@@ -13,6 +13,7 @@
     "test": "vitest run server",
     "test:e2e": "playwright test",
     "test:download": "npm run build && node scripts/smoke-production-download.mjs",
+    "test:render": "npm run build && node scripts/smoke-render-deployment.mjs",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.client.json --noEmit",
     "lint": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.client.json --noEmit"

@@ -20,11 +20,15 @@ npm.cmd install
 npm.cmd run dev
 ```
 
-Open <http://127.0.0.1:5173>. The Express API listens on `127.0.0.1:3001`; the Vite server proxies `/api`. `npm.cmd run build` creates the client and server outputs, and `npm.cmd start` runs the built local app. The scripts `npm.cmd test` (Vitest), `npm.cmd run test:e2e` (Playwright), `npm.cmd run test:download` (production HTTP download), and `npm.cmd run typecheck` are separate. The first E2E run may need `npm.cmd exec -- playwright install chromium`.
+Open <http://127.0.0.1:5173>. The Express API listens on `127.0.0.1:3001`; the Vite server proxies `/api`. `npm.cmd run build` creates the client and server outputs, and `npm.cmd start` runs the built local app. The scripts `npm.cmd test` (Vitest), `npm.cmd run test:e2e` (Playwright), `npm.cmd run test:download` (production HTTP download), `npm.cmd run test:render` (production auth/health smoke test), and `npm.cmd run typecheck` are separate. The first E2E run may need `npm.cmd exec -- playwright install chromium`.
+
+## Render deployment
+
+The repository includes a **$0 Render Free demo** Blueprint (`render.yaml`). It is disposable, not production-ready: Render Free loses local SQLite data, uploads, and exports when the service sleeps, restarts, or redeploys, and may take about a minute to wake. Do not store important or sensitive material there. Production binds to `0.0.0.0` and requires a unique `APP_ACCESS_PASSWORD` (16+ characters); local mode remains loopback-only. Follow [`docs/RENDER_DEPLOYMENT.md`](docs/RENDER_DEPLOYMENT.md). No hosted service is created automatically.
 
 ## Data and privacy
 
-Projects are stored in `data/studystein.sqlite`; uploaded documents and generated files are stored under `storage/`. These paths, `node_modules`, build output, and browser test artifacts are ignored by Git. The app binds to loopback, caps uploads at 20 MB per file by default, verifies file signatures, uses generated storage names, rate-limits APIs, applies security headers, and serves downloads by opaque export ID. Local mode is single-user and has no authentication or multi-user access controls.
+Projects are stored in `data/studystein.sqlite`; uploaded documents and generated files are stored under `storage/`. These paths, `node_modules`, build output, and browser test artifacts are ignored by Git. Local mode binds to loopback; the Render Free demo uses ephemeral storage and protects the UI/API with shared HTTP Basic Auth. The app caps uploads at 20 MB per file by default, verifies file signatures, uses generated storage names, rate-limits APIs, applies security headers, and serves downloads by opaque export ID. Hosted mode remains a single-user pilot, not multi-user access control.
 
 The optional PWA caches only the local interface shell. API responses, uploads, and exports are excluded from service-worker caching. Do not expose the development server on a public interface without adding authentication, TLS, and deployment hardening.
 
@@ -45,4 +49,8 @@ PDF, DOCX, and PPTX files are extracted locally. Image OCR and scanned-PDF OCR u
 - `ARCHITECTURE.md` — modules, data, and local security boundaries.
 - `SECURITY.md` — threat model and handling rules.
 - `DEVELOPMENT_STATUS.md` — implemented, tested, and unfinished work.
+- `docs/API_CONTRACTS.md` — implemented API request/response contracts.
+- `docs/DIRECTORY_OWNERSHIP.md` — component owners, protected files, and PR rules.
+- `docs/ANTIGRAVITY_HANDOFF.md` — standalone coding-agent onboarding; no chat history required.
+- `docs/RENDER_DEPLOYMENT.md` — Render Blueprint setup, required secrets, disk behavior, and hosted limitations.
 - `docs/skill-review.md` — selective VoltAgent skill-source review and Manus compatibility decisions.

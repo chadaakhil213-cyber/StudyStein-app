@@ -6,7 +6,7 @@ import multer from 'multer';
 import rateLimit from 'express-rate-limit';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { db, uploadDir, exportDir, createDraftProject, nowIso } from './db.js';
@@ -17,10 +17,32 @@ import { LessonSchema, outputFormats, type OutputFormat } from './types.js';
 
 const app = express();
 const port = Number(process.env.PORT || 3001);
-const appOrigin = process.env.APP_ORIGIN || 'http://127.0.0.1:5173';
+const host = process.env.HOST || '127.0.0.1';
+const appOrigin = process.env.APP_ORIGIN || (process.env.NODE_ENV === 'production' ? false : 'http://127.0.0.1:5173');
 app.disable('x-powered-by');
-app.use(helmet({ crossOriginResourcePolicy: { policy:'same-site' }, contentSecurityPolicy: { directives: { defaultSrc:["'self'"], scriptSrc:["'self'"], styleSrc:["'self'","'unsafe-inline'"], imgSrc:["'self'",'data:','https://i.ytimg.com'], connectSrc:["'self'"], fontSrc:["'self'","data:"], objectSrc:["'none'"], frameAncestors:["'none'"] } } }));
+app.use(helmet({ crossOriginResourcePolicy: { policy:'same-site' }, contentSecurityPolicy: { directives: { defaultSrc:["'self'"], scriptSrc:["'self'"], styleSrc:["'self'","'unsafe-inline'"], imgSrc:["'self'",'data:','https://i.ytimg.com'], connectSrc:["'self'"], fontSrc:["'self'",'data:'], objectSrc:["'none'"], frameAncestors:["'none'"] } } }));
 app.use(cors({ origin: appOrigin, methods:['GET','POST','PUT','DELETE'], credentials:false, maxAge:600 }));
+const accessPassword = process.env.APP_ACCESS_PASSWORD;
+const accessUser = process.env.APP_ACCESS_USER || 'teacher';
+if (process.env.NODE_ENV === 'production' && (!accessPassword || accessPassword.length < 16)) {
+  throw new Error('APP_ACCESS_PASSWORD must be set to at least 16 characters in production.');
+}
+app.use((req,res,next)=>{
+  if(!accessPassword||req.path==='/api/health')return next();
+  const authorization=req.header('authorization')||'';
+  const [scheme,encoded]=authorization.split(' ',2);
+  const credentials=scheme==='Basic'&&encoded?Buffer.from(encoded,'base64').toString('utf8'):'';
+  const separator=credentials.indexOf(':');
+  const username=separator>=0?credentials.slice(0,separator):'';
+  const password=separator>=0?credentials.slice(separator+1):'';
+  const expectedHash=createHash('sha256').update(accessPassword).digest();
+  const suppliedHash=createHash('sha256').update(password).digest();
+  if(username!==accessUser||!timingSafeEqual(suppliedHash,expectedHash)){
+    res.setHeader('WWW-Authenticate','Basic realm="StudyStein", charset="UTF-8"');
+    return res.status(401).json({error:'Authentication required.'});
+  }
+  next();
+});
 app.use(express.json({ limit:'300kb' }));
 app.use('/api', rateLimit({ windowMs:60_000, limit:100, standardHeaders:'draft-7', legacyHeaders:false }));
 const generateLimiter=rateLimit({windowMs:15*60_000,limit:12,standardHeaders:'draft-7',legacyHeaders:false,message:{error:'Generation limit reached. Wait a few minutes and try again.'}});
@@ -50,8 +72,8 @@ async function createExports(projectId:string,lesson:ReturnType<typeof LessonSch
   return rows;
 }
 
-app.get('/api/health',(_req,res)=>res.json({ok:true,service:'StudyStein local API',time:nowIso()}));
-app.get('/api/status',(_req,res)=>res.json({providers:providerStatus(),limits:{uploadMb:Number(process.env.MAX_UPLOAD_MB)||20},local:{database:true,ocr:true,mp4:true,localOnly:true}}));
+app.get('/api/health',(_req,res)=>res.json({ok:true,service:'StudyStein API',time:nowIso()}));
+app.get('/api/status',(_req,res)=>res.json({providers:providerStatus(),limits:{uploadMb:Number(process.env.MAX_UPLOAD_MB)||20},local:{database:true,ocr:true,mp4:true,localOnly:process.env.NODE_ENV!=='production'}}));
 
 app.post('/api/materials/upload',upload.array('files',10),async(req,res,next)=>{
   const files=(req.files||[]) as Express.Multer.File[];
@@ -177,4 +199,4 @@ app.use((error:unknown,_req:express.Request,res:express.Response,_next:express.N
   const message=errorMessage(error);const status=message.toLowerCase().includes('file too large')?413:400;
   res.status(status).json({error:message.slice(0,500)});
 });
-app.listen(port,'127.0.0.1',()=>console.log(`StudyStein local API listening on http://127.0.0.1:${port}`));
+app.listen(port,host,()=>console.log(`StudyStein API listening on http://${host}:${port}`));

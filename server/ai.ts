@@ -26,7 +26,7 @@ async function requestGemini(key: string, model: string, prompt: string): Promis
 async function requestOpenAICompatible(base: string, key: string, model: string, prompt: string, label: string): Promise<unknown> {
   const headers: Record<string, string> = { authorization: `Bearer ${key}`, 'content-type': 'application/json' };
   if (label === 'OpenRouter') {
-    headers['HTTP-Referer'] = process.env.OPENROUTER_SITE_URL || 'http://127.0.0.1:5173';
+    headers['HTTP-Referer'] = process.env.OPENROUTER_SITE_URL || process.env.APP_ORIGIN || process.env.RENDER_EXTERNAL_URL || 'http://127.0.0.1:5173';
     headers['X-Title'] = process.env.OPENROUTER_APP_NAME || 'StudyStein';
   }
   const response = await fetch(`${base}/chat/completions`, { method: 'POST', signal: abortSignal(), headers, body: JSON.stringify({
