@@ -5,7 +5,7 @@
 ## Workspaces
 
 ### Teacher Workspace
-- **Lesson & PPT Studio**: Create structured lessons from topic, uploaded materials (PDF, DOCX, PPTX, JPG/PNG OCR), or pasted text; edit slides/overview inline; ask the grounded tutor; and export real **Editable PPTX**, **Animated PPTX** (native Open XML entrance/transition tags), **PDF**, **DOCX**, **MP4** (locally or via `RENDER_WORKER_URL`), and **Interactive HTML ZIP**.
+- **Lesson & PPT Studio**: Create structured lessons from topic, uploaded materials (PDF, DOCX, PPTX, JPG/PNG OCR), or pasted text; edit slides/overview inline; ask the grounded tutor; and export real **Editable PPTX**, **Animated PPTX** (native Open XML entrance/transition tags), **PDF**, **DOCX**, **MP4** (local Node only), and **Interactive HTML ZIP**. On Vercel, use browser WebM export or the Interactive HTML ZIP instead of MP4.
 - **Teacher Quiz & Assessment Creator**: Configure difficulty (`Easy`, `Moderate`, `Difficult`, `Mixed`), question count (default `10`, editable `1–30`), and question types (`MCQ`, `Assertion-Reason`, `Conceptual`, `Application`, `Short Answer`) with full answer keys, marking points, PDF/DOCX export, and optional Resend email sharing.
 - **AI Voice Studio**: Adapts dynamically to connected capabilities — ElevenLabs (accent/voice selection, stability, expressiveness, speed, MP3 download) when configured, or browser Web Speech API controls + `[pause Xs]` parsing when offline.
 - **Diagrams & Visuals**: Generates cleanly labelled educational SVG diagrams (SVG + PNG downloads).

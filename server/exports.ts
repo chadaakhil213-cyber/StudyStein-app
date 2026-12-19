@@ -238,8 +238,8 @@ function sceneSvg(scene: { title: string; narration: string; visual: string }, s
 
 export async function makeMp4(lessonInput: Lesson, outputPath: string) {
   const lesson = LessonSchema.parse(lessonInput);
-  if (isVercel && !process.env.RENDER_WORKER_URL) {
-    throw new Error('Server-side FFmpeg MP4 rendering requires an external RENDER_WORKER_URL on Vercel serverless, or use Interactive HTML ZIP / Animation Studio WebM export in the browser.');
+  if (isVercel) {
+    throw new Error('MP4 export is not available on Vercel serverless. Use browser WebM export or the Interactive HTML ZIP.');
   }
   const ffmpeg = require('ffmpeg-static') as string | null;
   if (!ffmpeg) throw new Error('The bundled FFmpeg executable is unavailable on this platform.');

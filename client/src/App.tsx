@@ -78,7 +78,6 @@ export default function App() {
   const [providers, setProviders] = useState<Record<string, boolean>>({});
   const [deploymentInfo, setDeploymentInfo] = useState<{
     platform?: string;
-    renderWorkerConfigured?: boolean;
     supabase?: { configured?: boolean; authEnabled?: boolean; storageEnabled?: boolean };
   }>({});
   const [statusLoading, setStatusLoading] = useState(true);
@@ -94,27 +93,42 @@ export default function App() {
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [authSignupRole, setAuthSignupRole] = useState<'student' | 'teacher'>('student');
+  const [teacherCode, setTeacherCode] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
 
   const refreshData = useCallback(async () => {
     try {
-      const [p, e, s, a] = await Promise.all([
-        api<{ projects: Project[] }>('/api/projects'),
-        api<{ exports: ExportItem[] }>('/api/exports'),
+      const [s, a] = await Promise.all([
         api<{ providers: Record<string, boolean>; deployment?: typeof deploymentInfo }>('/api/status'),
-        api<typeof authStatus>('/api/auth/status').catch(() => ({ authEnabled: false, authenticated: false, user: null })),
+        api<typeof authStatus>('/api/auth/status'),
       ]);
-      setProjects(p.projects);
-      setExportsList(e.exports);
       setProviders(s.providers);
       setDeploymentInfo(s.deployment || {});
       setAuthStatus(a);
+      setAuthModalOpen(a.authEnabled && !a.authenticated);
+      if (a.authEnabled && !a.authenticated) {
+        setProjects([]);
+        setExportsList([]);
+        return;
+      }
+
+      const [p, e] = await Promise.all([
+        api<{ projects: Project[] }>('/api/projects'),
+        api<{ exports: ExportItem[] }>('/api/exports'),
+      ]);
+      setProjects(p.projects);
+      setExportsList(e.exports);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not connect to the StudyStein service.');
     } finally {
       setStatusLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!authStatus.authEnabled || !authStatus.authenticated || !authStatus.user) return;
+    setWorkspaceRole(authStatus.user.role);
+  }, [authStatus]);
 
   useEffect(() => {
     void refreshData();
@@ -273,6 +287,7 @@ export default function App() {
         });
         setAuthToken(res.accessToken);
         setAuthStatus({ authEnabled: true, authenticated: true, user: res.user });
+        setWorkspaceRole(res.user.role);
         setAuthModalOpen(false);
         setNotice(`Signed in as ${res.user.email}.`);
         await refreshData();
@@ -280,15 +295,22 @@ export default function App() {
         const res = await api<{ accessToken: string | null; user: { userId: string; email: string; role: WorkspaceRole } | null; needsEmailVerification: boolean }>('/api/auth/signup', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ email: authEmail, password: authPassword, role: authSignupRole }),
+          body: JSON.stringify({
+            email: authEmail,
+            password: authPassword,
+            role: authSignupRole,
+            ...(authSignupRole === 'teacher' ? { teacherCode } : {}),
+          }),
         });
         if (res.accessToken && res.user) {
           setAuthToken(res.accessToken);
           setAuthStatus({ authEnabled: true, authenticated: true, user: res.user });
+          setWorkspaceRole(res.user.role);
           setAuthModalOpen(false);
           setNotice(`Account created for ${res.user.email}.`);
+          await refreshData();
         } else {
-          setAuthModalOpen(false);
+          setAuthMode('signin');
           setNotice('Check your email to verify your StudyStein account before signing in.');
         }
       }
@@ -302,10 +324,20 @@ export default function App() {
   const signOut = () => {
     setAuthToken(null);
     setAuthStatus(prev => ({ ...prev, authenticated: false, user: null }));
+    setAuthMode('signin');
     setNotice('Signed out of cloud session.');
     void refreshData();
   };
 
+  const availableRoles: WorkspaceRole[] = !authStatus.authEnabled
+    ? ['student', 'teacher']
+    : authStatus.authenticated && authStatus.user?.role === 'teacher'
+      ? ['teacher', 'student']
+      : authStatus.authenticated && authStatus.user?.role === 'admin'
+        ? ['admin']
+        : authStatus.authenticated
+          ? ['student']
+          : [];
   const navItems = [
     { id: 'create' as const, label: workspaceRole === 'student' ? 'Study Studio' : workspaceRole === 'admin' ? 'Admin' : 'Create', icon: WandSparkles },
     { id: 'projects' as const, label: 'My Projects', icon: FolderOpen },
@@ -342,7 +374,7 @@ export default function App() {
             ['teacher', 'Teacher', GraduationCap],
             ['student', 'Student', BookOpen],
             ['admin', 'Admin', ShieldAlert],
-          ] as const).map(([roleId, roleLabel, RoleIcon]) => (
+          ] as const).filter(([roleId]) => availableRoles.includes(roleId)).map(([roleId, roleLabel, RoleIcon]) => (
             <button
               key={roleId}
               type="button"
@@ -422,7 +454,7 @@ export default function App() {
 
           <div className="topbar-right">
             <div className="topbar-role-pills" aria-label="Quick workspace switch">
-              {(['teacher', 'student', 'admin'] as WorkspaceRole[]).map(r => (
+              {availableRoles.map(r => (
                 <button
                   key={r}
                   type="button"
@@ -642,9 +674,9 @@ export default function App() {
                     <span className={`provider-state ${deploymentInfo.supabase?.configured ? 'configured' : ''}`}><span />{deploymentInfo.supabase?.configured ? 'Configured' : 'Local fallback'}</span>
                   </div>
                   <div className="provider-row">
-                    <span><b>MP4 Film Renderer</b><small>{deploymentInfo.platform === 'vercel' ? 'Requires external RENDER_WORKER_URL on Vercel' : 'FFmpeg bundled locally'}</small></span>
-                    <span className={`provider-state ${deploymentInfo.platform !== 'vercel' || deploymentInfo.renderWorkerConfigured ? 'configured' : ''}`}>
-                      <span />{deploymentInfo.platform !== 'vercel' || deploymentInfo.renderWorkerConfigured ? 'Available' : 'Worker required'}
+                    <span><b>MP4 Film Renderer</b><small>{deploymentInfo.platform === 'vercel' ? 'Unavailable on Vercel; use browser WebM or Interactive HTML ZIP' : 'FFmpeg bundled locally'}</small></span>
+                    <span className={`provider-state ${deploymentInfo.platform !== 'vercel' ? 'configured' : ''}`}>
+                      <span />{deploymentInfo.platform !== 'vercel' ? 'Available' : 'Unavailable'}
                     </span>
                   </div>
                 </section>
@@ -665,12 +697,14 @@ export default function App() {
         </div>
       </main>
 
-      {authModalOpen && (
+      {(authModalOpen || (authStatus.authEnabled && !authStatus.authenticated)) && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="StudyStein Account">
           <div className="panel auth-modal">
             <div className="studio-meta-head">
               <b>{authMode === 'signin' ? 'Sign in to StudyStein' : 'Create StudyStein Account'}</b>
-              <button type="button" className="icon-btn" aria-label="Close" onClick={() => setAuthModalOpen(false)}><X size={16} /></button>
+              {!(authStatus.authEnabled && !authStatus.authenticated) && (
+                <button type="button" className="icon-btn" aria-label="Close" onClick={() => setAuthModalOpen(false)}><X size={16} /></button>
+              )}
             </div>
             <form onSubmit={e => void handleAuthSubmit(e)} className="studio-stack">
               <div>
@@ -683,11 +717,17 @@ export default function App() {
               </div>
               {authMode === 'signup' && (
                 <div>
-                  <label className="field-label" htmlFor="auth-role">ROLE</label>
+                  <label className="field-label" htmlFor="auth-role">I AM A</label>
                   <select id="auth-role" className="studio-select" value={authSignupRole} onChange={e => setAuthSignupRole(e.target.value as 'student' | 'teacher')}>
                     <option value="student">Student</option>
                     <option value="teacher">Teacher</option>
                   </select>
+                </div>
+              )}
+              {authMode === 'signup' && authSignupRole === 'teacher' && (
+                <div>
+                  <label className="field-label" htmlFor="teacher-code">TEACHER SIGN-UP CODE</label>
+                  <input id="teacher-code" type="password" required className="studio-input" value={teacherCode} onChange={e => setTeacherCode(e.target.value)} />
                 </div>
               )}
               <div className="studio-btn-group">

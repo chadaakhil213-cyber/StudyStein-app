@@ -214,7 +214,7 @@ async function callProvider(provider: string, prompt: string, expectJson = true,
   }
   if (provider === 'openrouter' && process.env.OPENROUTER_API_KEY) {
     return withRetry(() =>
-      requestOpenAICompatible('https://openrouter.ai/api/v1', process.env.OPENROUTER_API_KEY!, process.env.OPENROUTER_MODEL || 'openai/gpt-4o-mini', prompt, 'OpenRouter', expectJson, systemInstruction),
+      requestOpenAICompatible('https://openrouter.ai/api/v1', process.env.OPENROUTER_API_KEY!, process.env.OPENROUTER_MODEL || 'google/gemma-3-4b-it:free', prompt, 'OpenRouter', expectJson, systemInstruction),
     );
   }
   if (provider === 'mistral' && process.env.MISTRAL_API_KEY) {

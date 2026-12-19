@@ -14,3 +14,13 @@
 | **Live HTTP Endpoint Probing** | `curl` against `127.0.0.1:3000` | **PASS (Expected Error Handling)** | `/api/health` returned `200`; `/api/status` returned booleans only; `/api/student/quiz` with `difficulty` returned `HTTP 400`; `/api/diagrams/generate` returned sanitized upstream error (`API key not valid`) without secret leakage; `/api/openalex` hit `HTTP 429` rate limiting on shared sandbox IP without `OPENALEX_API_KEY`. |
 | **Playwright Browser E2E** | `npx playwright test` | **BLOCKED (Missing Browser Binary)** | 8 test cases listed (`chromium-desktop` + `chromium-mobile`), failed launching Chromium because `/ms-playwright/chromium_headless_shell-1260/...` is not installed in the container. |
 | **Secret Bundle Audit** | `grep` on `dist/client/` | **PASS** | Zero API keys or private tokens found in client JS/CSS bundles (only settings placeholder label text). |
+
+## Security Hardening Validation — 2026-12-19
+
+| Check | Command | Outcome | Notes |
+|---|---|---|---|
+| **Clean dependency install** | `npm ci` | **PASS** | Installed 382 packages; npm reported 0 vulnerabilities. npm printed non-blocking install-script approval warnings for esbuild, ffmpeg-static, tesseract.js, and protobufjs. |
+| **TypeScript checks** | `npm run typecheck` | **PASS** | Server and client TypeScript checks exited `0`. |
+| **Server tests** | `npm test` | **PASS (32/32)** | 5 test files passed. Includes real Express HTTP requests with mocked Supabase for teacher-code checks, signup roles, auth-required routes, public health/status, and student role denials. |
+| **Production build** | `npm run build` | **PASS** | Server TypeScript and Vite production build succeeded (1,593 modules). Vite warns that the main client JS chunk is about 958 kB and exceeds its 500 kB advisory threshold. |
+| **Live provider/auth checks** | Not run | **NOT TESTED** | Supabase and external provider credentials were not used for these tests; auth route behavior is tested with a mocked Supabase module. |
