@@ -56,22 +56,31 @@ test('student workspace enforces no quiz difficulty control and renders interact
   await expect(page.getByRole('heading', { name: 'Student Knowledge Check' })).toBeVisible();
   await expect(page.getByLabel(/difficulty/i)).toHaveCount(0);
 
+  await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: '3D Anatomy' }).click();
+  await expect(page.getByRole('heading', { name: 'Human Heart' })).toBeVisible();
+  await expect(page.getByText(/Simplified illustrative model only/)).toBeVisible();
+
   // Check Physics Sim & Animation Studio render cleanly
   await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: 'Physics Sim' }).click();
-  await expect(page.getByRole('heading', { name: 'Interactive Physics Simulation Lab' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Nonlinear Simple Pendulum (RK4 Integration)' })).toBeVisible();
 
   await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: 'Animations' }).click();
-  await page.getByRole('button', { name: 'Load Schematic Demo' }).click();
-  await expect(page.getByText(/Honest Scope Note:/)).toBeVisible();
+  await expect(page.getByLabel('CONCEPT OR TOPIC')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Generate Animation' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Export WebM Clip' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Load Schematic Demo' })).toHaveCount(0);
+
+  await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: 'Problem Visualizer' }).click();
+  await expect(page.getByRole('heading', { name: 'Problem Visualization & Guided Hints' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Visualize Problem' })).toBeDisabled();
 
   expect(errors).toEqual([]);
 });
 
-test('admin workspace renders only Not Configured Yet', async ({ page }) => {
+test('unauthenticated users cannot select the Admin workspace', async ({ page }) => {
   await page.goto('/', { waitUntil: 'domcontentloaded' });
   if (await page.getByRole('button', { name: 'Open navigation' }).isVisible().catch(() => false)) {
     await page.getByRole('button', { name: 'Open navigation' }).click();
   }
-  await page.getByRole('group', { name: 'Workspace selector' }).getByRole('button', { name: 'Admin' }).click();
-  await expect(page.getByText('Not Configured Yet')).toBeVisible();
+  await expect(page.getByRole('group', { name: 'Workspace selector' }).getByRole('button', { name: 'Admin' })).toHaveCount(0);
 });

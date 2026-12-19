@@ -12,6 +12,7 @@ import {
   FileText,
   Film,
   GraduationCap,
+  History,
   HeartPulse,
   LoaderCircle,
   MessageSquareText,
@@ -37,6 +38,7 @@ import { AnimationStudio } from './AnimationStudio';
 import { AnatomyStudio } from './AnatomyStudio';
 import { PhysicsStudio } from './PhysicsStudio';
 import { VoiceStudio } from './VoiceStudio';
+import { ProblemVisualizer } from './ProblemVisualizer';
 
 type StudentTab =
   | 'notes'
@@ -44,10 +46,12 @@ type StudentTab =
   | 'animations'
   | 'anatomy'
   | 'physics'
+  | 'problem'
   | 'discovery'
   | 'call'
   | 'blurting'
-  | 'quiz';
+  | 'quiz'
+  | 'progress';
 
 interface Props {
   onError: (msg: string) => void;
@@ -91,6 +95,7 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
   // Student Quiz (NO difficulty control allowed!)
   const [quizBusy, setQuizBusy] = useState(false);
   const [quiz, setQuiz] = useState<StudentQuiz | null>(null);
+  const [quizId, setQuizId] = useState('');
   const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
   const [gradeBusy, setGradeBusy] = useState(false);
   const [gradeResult, setGradeResult] = useState<{
@@ -110,6 +115,12 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
       concept: string;
     }>;
   } | null>(null);
+  const [progressBusy, setProgressBusy] = useState(false);
+  const [progressError, setProgressError] = useState('');
+  const [progress, setProgress] = useState<{
+    quizzes: Array<{ topic: string; score: number; total: number; weakConcepts: string[]; createdAt: string; evidenceType: 'quiz' }>;
+    blurting: Array<{ topic: string; coverageScore: number; summary: string; createdAt: string; evidenceType: 'blurting' }>;
+  }>({ quizzes: [], blurting: [] });
 
   const availableHeadings = useMemo(() => {
     const set = new Set<string>();
@@ -232,6 +243,8 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
       return;
     }
     setDiscBusy(true);
+    setVideos([]);
+    setPapers([]);
     setVideoErr('');
     setPaperErr('');
     const [ytRes, oaRes] = await Promise.allSettled([
@@ -283,7 +296,7 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
     setQuizAnswers({});
     onError('');
     try {
-      const res = await api<{ quiz: StudentQuiz; provider: string }>('/api/student/quiz', {
+      const res = await api<{ quizId: string; quiz: StudentQuiz; provider: string }>('/api/student/quiz', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -294,6 +307,7 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
         }),
       });
       setQuiz(res.quiz);
+      setQuizId(res.quizId);
       onNotice(`Personalized knowledge quiz generated via ${res.provider}.`);
     } catch (e) {
       onError(e instanceof Error ? e.message : 'Student quiz generation failed.');
@@ -303,7 +317,11 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
   };
 
   const submitStudentQuiz = async () => {
-    if (!quiz) return;
+    if (!quiz || !quizId) return;
+    if (Object.keys(quizAnswers).length !== quiz.questions.length) {
+      onError('Answer every question before submitting the quiz.');
+      return;
+    }
     setGradeBusy(true);
     onError('');
     try {
@@ -311,18 +329,28 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          topic: quiz.title,
-          studyMode: quiz.studyMode,
-          derivedDifficulty: quiz.derivedDifficulty,
-          questions: quiz.questions,
+          quizId,
           answers: quizAnswers,
         }),
       });
       setGradeResult(res);
+      setQuizId('');
     } catch (e) {
       onError(e instanceof Error ? e.message : 'Grading failed.');
     } finally {
       setGradeBusy(false);
+    }
+  };
+
+  const loadProgress = async () => {
+    setProgressBusy(true);
+    setProgressError('');
+    try {
+      setProgress(await api<typeof progress>('/api/student/progress'));
+    } catch (e) {
+      setProgressError(e instanceof Error ? e.message : 'Learning evidence could not be loaded.');
+    } finally {
+      setProgressBusy(false);
     }
   };
 
@@ -332,10 +360,12 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
     { id: 'animations', label: 'Animations', icon: Film },
     { id: 'anatomy', label: '3D Anatomy', icon: HeartPulse },
     { id: 'physics', label: 'Physics Sim', icon: Atom },
+    { id: 'problem', label: 'Problem Visualizer', icon: Sparkles },
     { id: 'discovery', label: 'Videos & Research', icon: Youtube },
     { id: 'call', label: 'AI Call & Doubts', icon: PhoneCall },
     { id: 'blurting', label: 'Blurting Recall', icon: Brain },
     { id: 'quiz', label: 'Knowledge Quiz', icon: CheckCircle2 },
+    { id: 'progress', label: 'Progress Record', icon: History },
   ];
 
   return (
@@ -489,7 +519,10 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
             key={t.id}
             type="button"
             className={`studio-tab-btn ${tab === t.id ? 'active' : ''}`}
-            onClick={() => setTab(t.id)}
+            onClick={() => {
+              setTab(t.id);
+              if (t.id === 'progress') void loadProgress();
+            }}
           >
             <t.icon size={15} />
             <span>{t.label}</span>
@@ -642,6 +675,15 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
 
       {tab === 'anatomy' && <AnatomyStudio />}
       {tab === 'physics' && <PhysicsStudio />}
+      {tab === 'problem' && (
+        <ProblemVisualizer
+          topic={topic}
+          subject={subject}
+          grade={grade}
+          context={combinedSourceText}
+          onNotice={onNotice}
+        />
+      )}
 
       {tab === 'discovery' && (
         <div className="panel studio-card">
@@ -859,7 +901,12 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
                 </div>
               ))}
 
-              <button type="button" className="primary-btn" onClick={() => void submitStudentQuiz()} disabled={gradeBusy}>
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => void submitStudentQuiz()}
+                disabled={gradeBusy || !quizId || quiz.questions.some(question => quizAnswers[question.id] === undefined)}
+              >
                 {gradeBusy ? <><LoaderCircle size={15} className="spin" /> Grading…</> : 'Submit Quiz & Inspect Mistakes'}
               </button>
 
@@ -891,6 +938,55 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
             </div>
           )}
         </div>
+      )}
+
+      {tab === 'progress' && (
+        <section className="panel studio-card">
+          <div className="panel-heading compact-inline">
+            <div className="step-number"><History size={15} /></div>
+            <div>
+              <h2>Student Progress Record</h2>
+              <p>Review evidence from completed knowledge quizzes and Blurting sessions. Opening a page is not counted as mastery.</p>
+            </div>
+            <button type="button" className="secondary-btn" onClick={() => void loadProgress()} disabled={progressBusy}>
+              {progressBusy ? <><LoaderCircle size={14} className="spin" /> Loading…</> : 'Refresh record'}
+            </button>
+          </div>
+          {progressError && <p className="inline-error" role="alert">{progressError}</p>}
+          {progressBusy && progress.quizzes.length === 0 && progress.blurting.length === 0 ? (
+            <div className="studio-empty"><LoaderCircle size={24} className="spin" /><b>Loading learning evidence…</b></div>
+          ) : progress.quizzes.length === 0 && progress.blurting.length === 0 ? (
+            <div className="studio-empty">
+              <History size={28} />
+              <b>No learning evidence recorded yet</b>
+              <p>Complete a knowledge quiz or Blurting session to begin your progress record.</p>
+            </div>
+          ) : (
+            <div className="series-list">
+              {[
+                ...progress.quizzes.map(item => ({ ...item, date: item.createdAt, sortTime: Date.parse(item.createdAt) || 0 })),
+                ...progress.blurting.map(item => ({ ...item, date: item.createdAt, sortTime: Date.parse(item.createdAt) || 0 })),
+              ].sort((a, b) => b.sortTime - a.sortTime).map((item, index) => (
+                <article className="series-card" key={`${item.evidenceType}-${item.createdAt}-${index}`}>
+                  <span className="pill-tag">{item.evidenceType === 'quiz' ? 'Knowledge quiz' : 'Blurting recall'}</span>
+                  <h3>{item.topic}</h3>
+                  <small>{new Date(item.date).toLocaleString()}</small>
+                  {item.evidenceType === 'quiz' ? (
+                    <>
+                      <p>Score: {item.score}/{item.total}</p>
+                      {item.weakConcepts.length > 0 && <p>Review: {item.weakConcepts.join(', ')}</p>}
+                    </>
+                  ) : (
+                    <>
+                      <p>Concept coverage: {item.coverageScore}%</p>
+                      <p>{item.summary}</p>
+                    </>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
       )}
     </div>
   );

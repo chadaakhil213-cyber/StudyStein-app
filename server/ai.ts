@@ -4,12 +4,14 @@ import {
   AnimationPlanSchema,
   BlurtingEvaluationSchema,
   LessonSchema,
+  ProblemVisualizationSchema,
   SmartNotesSchema,
   StudentQuizSchema,
   TeacherAssessmentSchema,
   type AnimationPlan,
   type BlurtingEvaluation,
   type Lesson,
+  type ProblemVisualization,
   type SmartNotes,
   type StudentQuiz,
   type TeacherAssessment,
@@ -95,7 +97,7 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
 function createGeminiClient() {
   return new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY!,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: timeoutMs },
   });
 }
 
@@ -213,8 +215,12 @@ async function callProvider(provider: string, prompt: string, expectJson = true,
     );
   }
   if (provider === 'openrouter' && process.env.OPENROUTER_API_KEY) {
+    const model = process.env.OPENROUTER_MODEL || 'google/gemma-3-4b-it:free';
+    if (!model.endsWith(':free')) {
+      throw new ProviderHttpError('OpenRouter model must end in :free.', 400, 'upstream');
+    }
     return withRetry(() =>
-      requestOpenAICompatible('https://openrouter.ai/api/v1', process.env.OPENROUTER_API_KEY!, process.env.OPENROUTER_MODEL || 'google/gemma-3-4b-it:free', prompt, 'OpenRouter', expectJson, systemInstruction),
+      requestOpenAICompatible('https://openrouter.ai/api/v1', process.env.OPENROUTER_API_KEY!, model, prompt, 'OpenRouter', expectJson, systemInstruction),
     );
   }
   if (provider === 'mistral' && process.env.MISTRAL_API_KEY) {
@@ -249,12 +255,32 @@ async function runStructuredPrompt<T>(
   }
   const failures: string[] = [];
   for (const provider of configured) {
-    try {
-      const raw = await callProvider(provider, prompt, true, systemInstruction);
-      const parsed = parseFn(raw);
-      return { data: parsed, provider };
-    } catch (error) {
-      failures.push(`${provider}: ${error instanceof Error ? error.message : 'request failed'}`);
+    let validationFeedback = '';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const requestPrompt = attempt === 0
+        ? prompt
+        : `${prompt}\n\nYour previous response did not pass validation. Correct these issues and return the complete JSON again:\n${validationFeedback}`;
+      let raw: unknown;
+      try {
+        raw = await callProvider(provider, requestPrompt, true, systemInstruction);
+      } catch (error) {
+        if (attempt === 0 && error instanceof ProviderHttpError && error.category === 'validation') {
+          validationFeedback = error.message.slice(0, 800);
+          continue;
+        }
+        failures.push(`${provider}: ${error instanceof Error ? error.message : 'request failed'}`);
+        break;
+      }
+
+      try {
+        return { data: parseFn(raw), provider };
+      } catch (error) {
+        if (attempt === 0) {
+          validationFeedback = error instanceof Error ? error.message.slice(0, 800) : 'The JSON did not match the required schema.';
+          continue;
+        }
+        failures.push(`${provider}: ${error instanceof Error ? error.message : 'response validation failed'}`);
+      }
     }
   }
   throw new Error(`All configured AI providers failed: ${failures.join('; ')}`);
@@ -360,6 +386,47 @@ SOURCE MATERIAL:\n${input.sourceText.slice(0, 38000)}`;
 
   const { data, provider } = await runStructuredPrompt(prompt, raw => SmartNotesSchema.parse(raw));
   return { notes: data, provider };
+}
+
+export async function generateProblemVisualization(input: {
+  problemText: string;
+  subject: string;
+  grade: string;
+  context: string;
+}): Promise<{ visualization: ProblemVisualization; provider: string }> {
+  const prompt = `Interpret this student's problem and return a strictly structured learning aid as JSON.
+Grade: ${input.grade}
+Subject: ${input.subject}
+Problem statement (authoritative for givens; never invent or silently alter values, signs, or units):
+${input.problemText}
+
+Study context (use only to interpret terms, never to add missing givens):
+${input.context.slice(0, 16000)}
+
+Return fields: problemRestatement, given [{label,value,unit,sourceQuote}], unknowns, relationships [{name,equation,explanation}], diagram {nodes:[{id,label,x,y}],edges:[{from,to,label}]}, assumptions, clarificationQuestions, hints.
+Every given must quote the exact evidence from the problem statement in sourceQuote. Use an empty unit string if no unit is stated. If a necessary value or condition is missing, identify it in clarificationQuestions and do not assume it.
+Use only plain equation text; do not emit code, SVG, HTML, or executable expressions. Make a generic data diagram with 1-8 labeled nodes positioned from 10 to 90 and edges that reference existing node IDs.
+Provide 2-4 progressive hints that guide the student toward the next reasoning step. Do not compute or reveal the final answer or an unknown's numeric value. Do not include an answer field.
+If the problem is ambiguous, make that explicit in the restatement and ask for clarification rather than guessing.`;
+  const { data, provider } = await runStructuredPrompt(
+    prompt,
+    raw => {
+      const parsed = ProblemVisualizationSchema.parse(raw);
+      for (const item of parsed.given) {
+        const quote = item.sourceQuote.toLocaleLowerCase();
+        if (
+          !input.problemText.toLocaleLowerCase().includes(quote) ||
+          !quote.includes(item.value.toLocaleLowerCase()) ||
+          (item.unit && !quote.includes(item.unit.toLocaleLowerCase()))
+        ) {
+          throw new Error('Every given value and unit must be supported by an exact quote from the problem statement.');
+        }
+      }
+      return parsed;
+    },
+    'You are a careful school tutor. Preserve the learner’s exact givens, flag ambiguity, and guide with progressive hints without solving the problem.',
+  );
+  return { visualization: data, provider };
 }
 
 export async function evaluateBlurting(input: {

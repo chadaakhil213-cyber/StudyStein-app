@@ -68,6 +68,7 @@ create table if not exists public.quiz_attempts (
   score integer not null,
   total integer not null,
   weak_concepts jsonb not null default '[]'::jsonb,
+  grade_result jsonb,
   created_at timestamptz not null default now()
 );
 
@@ -81,10 +82,26 @@ create table if not exists public.blurting_sessions (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.student_quiz_sessions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  topic text not null,
+  study_mode text not null check (study_mode in ('first_time', 'revision')),
+  derived_difficulty text not null check (derived_difficulty in ('foundational', 'balanced', 'challenging')),
+  quiz_json jsonb not null,
+  created_at timestamptz not null default now()
+);
+
+alter table public.quiz_attempts
+  add column if not exists quiz_session_id uuid;
+
 create index if not exists idx_projects_owner on public.projects(owner_id, updated_at desc);
 create index if not exists idx_materials_project on public.materials(project_id);
 create index if not exists idx_exports_project on public.exports(project_id, created_at desc);
 create index if not exists idx_quiz_attempts_user on public.quiz_attempts(user_id, created_at desc);
+create unique index if not exists idx_quiz_attempts_session on public.quiz_attempts(quiz_session_id) where quiz_session_id is not null;
+create index if not exists idx_blurting_sessions_user on public.blurting_sessions(user_id, created_at desc);
+create index if not exists idx_student_quiz_sessions_user on public.student_quiz_sessions(user_id, created_at desc);
 
 -- Row Level Security
 alter table public.profiles enable row level security;
@@ -93,6 +110,7 @@ alter table public.materials enable row level security;
 alter table public.exports enable row level security;
 alter table public.quiz_attempts enable row level security;
 alter table public.blurting_sessions enable row level security;
+alter table public.student_quiz_sessions enable row level security;
 
 -- Profiles: users can view and update their own display_name only (role is managed server-side)
 create policy "profiles_select_own" on public.profiles
@@ -125,6 +143,9 @@ create policy "quiz_attempts_owner_all" on public.quiz_attempts
 create policy "blurting_owner_all" on public.blurting_sessions
   for all using (auth.uid() = user_id)
   with check (auth.uid() = user_id);
+
+-- Quiz answer keys are server-only. The service role bypasses RLS; no client policy is granted.
+drop policy if exists "student_quiz_sessions_owner_all" on public.student_quiz_sessions;
 
 -- Private storage buckets for uploads and exports
 insert into storage.buckets (id, name, public)

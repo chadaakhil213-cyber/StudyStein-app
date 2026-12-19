@@ -8,6 +8,7 @@
 
 ## Authentication & Authorization (Supabase + RLS)
 - Schema and Row-Level Security policies live in `supabase/migrations/001_initial_schema.sql`.
+- Apply `supabase/migrations/002_student_quiz_sessions_server_only.sql` and `003_recoverable_quiz_grades.sql` to existing Supabase installations, in order. Quiz sessions contain answer keys and intentionally have no client RLS policy; only the trusted service role reads or writes them. Migration 003 adds a nullable stored grade result for safe retry recovery.
 - Optional Supabase Auth tokens are verified server-side via `resolveAuthContext(req)` using `Authorization: Bearer <token>`, stored in JS memory only (`client/src/api.ts`), never `localStorage`.
 - `profiles.role` is protected against self-escalation in RLS `WITH CHECK` policies.
 - User ownership checks (`assertProjectOwnership`, `materialRow.owner_id`, `exportRow.owner_id`) enforce per-user isolation on reads, updates, deletes, and export downloads when authentication is active.
@@ -15,6 +16,8 @@
 ## Student Quiz Anti-Bypass Rule
 - `POST /api/student/quiz` explicitly rejects requests containing `difficulty` or `intensity` fields (`HTTP 400`).
 - Difficulty (`foundational`, `balanced`, `challenging`) is derived server-side from `studyMode`, source text density, and stored user accuracy history.
+- Quiz submissions send only the quiz session ID and chosen indexes. The server grades against its stored key, rejects incomplete/extra answers, consumes a session once, and records quiz evidence. The Progress Record exposes quiz and blurting evidence; it does not infer mastery from page visits.
+- Problem-visualization output is validated as data (including diagram coordinates and node references) and rendered with fixed React/SVG elements; model output is never executed as code, HTML, or SVG.
 
 ## Upload, Export & HTTP Hardening
 - `helmet` configures strict security headers (`frameguard: false` + `frameAncestors` for AI Studio iframe compatibility, `X-Content-Type-Options: nosniff`, `objectSrc: 'none'`).

@@ -802,6 +802,7 @@ export function AnatomyStudio({ initialModel = 'heart' }: { initialModel?: Anato
           <span className="field-label">3D ANATOMY & CELLULAR STUDIO</span>
           <h2 style={{ margin: '4px 0 0', fontSize: '18px', color: '#172554' }}>{spec.title}</h2>
           <p style={{ margin: '3px 0 0', fontSize: '11px', color: '#64748b' }}>{spec.subtitle}</p>
+          <p className="honesty-note">Simplified illustrative model only; not a medically accurate reference or to scale. Check structure names and positions against your textbook.</p>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
           {(Object.keys(MODEL_SPECS) as AnatomyModelId[]).map(id => (

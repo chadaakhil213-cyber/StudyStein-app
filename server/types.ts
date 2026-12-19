@@ -82,6 +82,23 @@ export const StudentQuizSchema = z.object({
   derivedDifficulty: z.enum(['foundational', 'balanced', 'challenging']),
   rationale: z.string().min(1),
   questions: z.array(AssessmentQuestionSchema).min(3).max(12),
+}).superRefine((quiz, ctx) => {
+  const ids = new Set<string>();
+  quiz.questions.forEach((question, index) => {
+    if (ids.has(question.id)) {
+      ctx.addIssue({ code: 'custom', path: ['questions', index, 'id'], message: 'Question IDs must be unique.' });
+    }
+    ids.add(question.id);
+    if (
+      question.choices?.length !== 4 ||
+      !Number.isInteger(question.answerIndex) ||
+      question.answerIndex === undefined ||
+      question.answerIndex < 0 ||
+      question.answerIndex >= 4
+    ) {
+      ctx.addIssue({ code: 'custom', path: ['questions', index], message: 'Student quiz questions require four choices and one valid answer index.' });
+    }
+  });
 });
 export type StudentQuiz = z.infer<typeof StudentQuizSchema>;
 
@@ -108,6 +125,49 @@ export const BlurtingEvaluationSchema = z.object({
 });
 export type BlurtingEvaluation = z.infer<typeof BlurtingEvaluationSchema>;
 
+export const ProblemVisualizationSchema = z.object({
+  problemRestatement: z.string().min(1).max(1200),
+  given: z.array(z.object({
+    label: z.string().min(1).max(120),
+    value: z.string().min(1).max(80),
+    unit: z.string().max(40),
+    sourceQuote: z.string().min(1).max(300),
+  })).max(12),
+  unknowns: z.array(z.string().min(1).max(120)).min(1).max(8),
+  relationships: z.array(z.object({
+    name: z.string().min(1).max(120),
+    equation: z.string().min(1).max(240),
+    explanation: z.string().min(1).max(500),
+  })).max(8),
+  diagram: z.object({
+    nodes: z.array(z.object({
+      id: z.string().min(1).max(40),
+      label: z.string().min(1).max(100),
+      x: z.number().min(10).max(90),
+      y: z.number().min(10).max(90),
+    })).min(1).max(8),
+    edges: z.array(z.object({
+      from: z.string().min(1).max(40),
+      to: z.string().min(1).max(40),
+      label: z.string().max(100),
+    })).max(12),
+  }),
+  assumptions: z.array(z.string().min(1).max(240)).max(8),
+  clarificationQuestions: z.array(z.string().min(1).max(240)).max(6),
+  hints: z.array(z.string().min(1).max(360)).min(2).max(4),
+}).superRefine((value, ctx) => {
+  const nodeIds = new Set(value.diagram.nodes.map(node => node.id));
+  if (nodeIds.size !== value.diagram.nodes.length) {
+    ctx.addIssue({ code: 'custom', path: ['diagram', 'nodes'], message: 'Diagram node IDs must be unique.' });
+  }
+  value.diagram.edges.forEach((edge, index) => {
+    if (!nodeIds.has(edge.from) || !nodeIds.has(edge.to)) {
+      ctx.addIssue({ code: 'custom', path: ['diagram', 'edges', index], message: 'Diagram edges must reference existing nodes.' });
+    }
+  });
+});
+export type ProblemVisualization = z.infer<typeof ProblemVisualizationSchema>;
+
 export const AnimationPlanSchema = z.object({
   title: z.string().min(1),
   subject: z.string().min(1),
@@ -121,7 +181,7 @@ export const AnimationPlanSchema = z.object({
     narration: z.string().min(1),
     subtitle: z.string().min(1),
     visualCaption: z.string().min(1),
-    elements: z.array(z.string()).min(1).max(8),
+    elements: z.array(z.string().trim().min(1).max(180)).min(1).max(8),
     mathExpression: z.string().optional(),
     timelineYear: z.string().optional(),
   })).min(2).max(8),

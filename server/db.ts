@@ -79,10 +79,44 @@ export interface QuizAttemptRow {
   createdAt: string;
 }
 
+export interface StudentQuizSessionRow {
+  id: string;
+  userId?: string;
+  topic: string;
+  studyMode: 'first_time' | 'revision';
+  derivedDifficulty: string;
+  quizJson: string;
+  createdAt: string;
+}
+
+export interface BlurtingSessionRow {
+  id: string;
+  userId?: string;
+  topic: string;
+  coverageScore: number;
+  summary: string;
+  createdAt: string;
+}
+
 const projectsStore = new Map<string, ProjectRow>();
 const materialsStore = new Map<string, MaterialRow>();
 const exportsStore = new Map<string, ExportRow>();
 export const quizAttemptsStore: QuizAttemptRow[] = [];
+const studentQuizSessionsStore = new Map<string, StudentQuizSessionRow>();
+export const blurtingSessionsStore: BlurtingSessionRow[] = [];
+
+export function createStudentQuizSession(row: StudentQuizSessionRow) {
+  studentQuizSessionsStore.set(row.id, row);
+}
+
+export function getStudentQuizSession(id: string, userId?: string) {
+  const row = studentQuizSessionsStore.get(id);
+  return row && row.userId === userId ? row : undefined;
+}
+
+export function consumeStudentQuizSession(id: string) {
+  studentQuizSessionsStore.delete(id);
+}
 
 function pickFields<T extends object>(row: T, selectClause: string): Record<string, unknown> {
   const fields = selectClause.split(',').map(s => s.trim());

@@ -1,9 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { teacherCodeMatches } from './authz.js';
+import { StudentQuizSchema } from './types.js';
 
 const mocks = vi.hoisted(() => ({
   profiles: new Map<string, string>(),
   upsertCalls: [] as Array<{ profile: { id: string; role: string }; options: { onConflict: string; ignoreDuplicates: boolean } }>,
+  quizSessions: new Map<string, Record<string, unknown>>(),
+  quizAttempts: new Map<string, Record<string, unknown>>(),
+  failQuizSessionDelete: false,
   supabaseStatus: vi.fn(),
   resolveAuthContext: vi.fn(),
   signUp: vi.fn(),
@@ -46,6 +50,9 @@ describe('authorization gates and teacher signup', () => {
   beforeEach(() => {
     mocks.profiles.clear();
     mocks.upsertCalls.length = 0;
+    mocks.quizSessions.clear();
+    mocks.quizAttempts.clear();
+    mocks.failQuizSessionDelete = false;
     mocks.supabaseStatus.mockReturnValue({ authEnabled: true, configured: true, storageEnabled: true });
     mocks.resolveAuthContext.mockImplementation(async (req: { headers: { authorization?: string } }) => {
       const token = req.headers.authorization?.replace(/^Bearer /, '');
@@ -61,17 +68,60 @@ describe('authorization gates and teacher signup', () => {
       if (!mocks.profiles.has(profile.id)) mocks.profiles.set(profile.id, profile.role);
       return { error: null };
     });
-    mocks.from.mockImplementation(() => ({
-      upsert: mocks.upsert,
-      select: () => ({
-        eq: (_column: string, id: string) => ({
-          maybeSingle: async () => ({
-            data: mocks.profiles.has(id) ? { role: mocks.profiles.get(id) } : null,
-            error: null,
+    mocks.from.mockImplementation((table: string) => {
+      if (table === 'student_quiz_sessions' || table === 'quiz_attempts') {
+        const rows = table === 'student_quiz_sessions' ? mocks.quizSessions : mocks.quizAttempts;
+        const query = (operation: 'select' | 'delete') => {
+          const filters: Array<[string, unknown]> = [];
+          const builder: {
+            eq: (column: string, value: unknown) => typeof builder;
+            maybeSingle: () => Promise<{ data: Record<string, unknown> | null; error: null }>;
+            then?: (resolve: (result: { error: { message: string } | null }) => unknown) => Promise<unknown>;
+          } = {
+            eq: (column, value) => {
+              filters.push([column, value]);
+              return builder;
+            },
+            maybeSingle: async () => {
+              const row = Array.from(rows.values()).find(candidate => filters.every(([key, value]) => candidate[key] === value));
+              return { data: row || null, error: null };
+            },
+          };
+          if (operation === 'delete') {
+            builder.then = async resolve => {
+              if (table === 'student_quiz_sessions' && mocks.failQuizSessionDelete) {
+                return resolve({ error: { message: 'simulated database failure' } });
+              }
+              for (const [id, row] of rows.entries()) {
+                if (filters.every(([key, value]) => row[key] === value)) rows.delete(id);
+              }
+              return resolve({ error: null });
+            };
+          }
+          return builder;
+        };
+        return {
+          select: () => query('select'),
+          delete: () => query('delete'),
+          insert: async (row: Record<string, unknown>) => {
+            const id = table === 'student_quiz_sessions' ? String(row.id) : String(row.quiz_session_id);
+            rows.set(id, row);
+            return { error: null };
+          },
+        };
+      }
+      return {
+        upsert: mocks.upsert,
+        select: () => ({
+          eq: (_column: string, id: string) => ({
+            maybeSingle: async () => ({
+              data: mocks.profiles.has(id) ? { role: mocks.profiles.get(id) } : null,
+              error: null,
+            }),
           }),
         }),
-      }),
-    }));
+      };
+    });
     mocks.signUp.mockResolvedValue({
       data: {
         user: { id: 'new-user-id', email: 'new@example.test' },
@@ -104,6 +154,38 @@ describe('authorization gates and teacher signup', () => {
       role: 'teacher',
       ...(teacherCode === undefined ? {} : { teacherCode }),
     },
+  });
+
+  it('recovers the stored quiz grade after session cleanup fails', async () => {
+    const quiz = StudentQuizSchema.parse({
+      title: 'Motion',
+      studyMode: 'first_time',
+      derivedDifficulty: 'balanced',
+      rationale: 'Check the core ideas.',
+      questions: ['q1', 'q2', 'q3'].map((id, index) => ({
+        id,
+        type: 'mcq',
+        difficulty: 'easy',
+        question: `Question ${index + 1}`,
+        choices: ['A', 'B', 'C', 'D'],
+        answerIndex: index,
+        answerText: String.fromCharCode(65 + index),
+        explanation: 'Server-held explanation.',
+        concept: `Concept ${index + 1}`,
+        marks: 1,
+      })),
+    });
+    const quizId = 'c4e8d69c-64e3-48ca-986d-0a5752a3d192';
+    mocks.quizSessions.set(quizId, { id: quizId, user_id: 'student-id', quiz_json: quiz });
+    mocks.failQuizSessionDelete = true;
+    const body = { quizId, answers: { q1: 0, q2: 0, q3: 0 } };
+
+    const first = await send('/api/student/quiz/grade', { method: 'POST', token: 'student-token', body });
+    expect(first.response.status).toBe(502);
+
+    const retry = await send('/api/student/quiz/grade', { method: 'POST', token: 'student-token', body });
+    expect(retry.response.status).toBe(200);
+    expect(retry.body).toMatchObject({ score: 1, total: 3, percentage: 33 });
   });
 
   it('compares teacher codes safely and rejects empty codes', () => {
