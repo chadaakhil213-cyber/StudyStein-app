@@ -213,8 +213,12 @@ async function callProvider(provider: string, prompt: string, expectJson = true,
     );
   }
   if (provider === 'openrouter' && process.env.OPENROUTER_API_KEY) {
+    const model = process.env.OPENROUTER_MODEL || 'google/gemma-3-4b-it:free';
+    if (!model.endsWith(':free')) {
+      throw new ProviderHttpError('OpenRouter model must end in :free.', 400, 'upstream');
+    }
     return withRetry(() =>
-      requestOpenAICompatible('https://openrouter.ai/api/v1', process.env.OPENROUTER_API_KEY!, process.env.OPENROUTER_MODEL || 'google/gemma-3-4b-it:free', prompt, 'OpenRouter', expectJson, systemInstruction),
+      requestOpenAICompatible('https://openrouter.ai/api/v1', process.env.OPENROUTER_API_KEY!, model, prompt, 'OpenRouter', expectJson, systemInstruction),
     );
   }
   if (provider === 'mistral' && process.env.MISTRAL_API_KEY) {
@@ -249,12 +253,32 @@ async function runStructuredPrompt<T>(
   }
   const failures: string[] = [];
   for (const provider of configured) {
-    try {
-      const raw = await callProvider(provider, prompt, true, systemInstruction);
-      const parsed = parseFn(raw);
-      return { data: parsed, provider };
-    } catch (error) {
-      failures.push(`${provider}: ${error instanceof Error ? error.message : 'request failed'}`);
+    let validationFeedback = '';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const requestPrompt = attempt === 0
+        ? prompt
+        : `${prompt}\n\nYour previous response did not pass validation. Correct these issues and return the complete JSON again:\n${validationFeedback}`;
+      let raw: unknown;
+      try {
+        raw = await callProvider(provider, requestPrompt, true, systemInstruction);
+      } catch (error) {
+        if (attempt === 0 && error instanceof ProviderHttpError && error.category === 'validation') {
+          validationFeedback = error.message.slice(0, 800);
+          continue;
+        }
+        failures.push(`${provider}: ${error instanceof Error ? error.message : 'request failed'}`);
+        break;
+      }
+
+      try {
+        return { data: parseFn(raw), provider };
+      } catch (error) {
+        if (attempt === 0) {
+          validationFeedback = error instanceof Error ? error.message.slice(0, 800) : 'The JSON did not match the required schema.';
+          continue;
+        }
+        failures.push(`${provider}: ${error instanceof Error ? error.message : 'response validation failed'}`);
+      }
     }
   }
   throw new Error(`All configured AI providers failed: ${failures.join('; ')}`);

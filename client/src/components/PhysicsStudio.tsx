@@ -32,6 +32,7 @@ export function PhysicsStudio() {
     omega: 0,
     px: 0,
     py: 0,
+    flightDone: false,
     vx: 0,
     vy: 0,
     trail: [] as Array<{ x: number; y: number }>,
@@ -52,6 +53,7 @@ export function PhysicsStudio() {
       omega: 0,
       px: 0,
       py: 0,
+      flightDone: false,
       vx: speedV0 * Math.cos(rad),
       vy: speedV0 * Math.sin(rad),
       trail: [{ x: 0, y: 0 }],
@@ -67,7 +69,7 @@ export function PhysicsStudio() {
   useEffect(() => {
     resetSim();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [simId, initAngleDeg, speedV0, launchAngleDeg, orbitVel]);
+  }, [simId, initAngleDeg, speedV0, launchAngleDeg, orbitVel, gravity, lengthM, airDrag, freq1, freq2, amp]);
 
   useEffect(() => {
     let raf = 0;
@@ -104,7 +106,7 @@ export function PhysicsStudio() {
             'Small-Angle Period': `${(2 * Math.PI * Math.sqrt(lengthM / gravity)).toFixed(2)} s`,
           });
         } else if (simId === 'projectile') {
-          if (st.py >= 0 || st.t === 0) {
+          if (!st.flightDone) {
             const drag = airDrag ? 0.018 : 0;
             const speed = Math.hypot(st.vx, st.vy);
             const ax = -drag * speed * st.vx;
@@ -113,7 +115,10 @@ export function PhysicsStudio() {
             st.vy += ay * dt;
             st.px += st.vx * dt;
             st.py += st.vy * dt;
-            if (st.py < 0) st.py = 0;
+            if (st.py < 0) {
+              st.py = 0;
+              st.flightDone = true;
+            }
             st.t += dt;
             st.trail.push({ x: st.px, y: st.py });
             st.history.push({ t: st.t, v1: st.py, v2: Math.hypot(st.vx, st.vy) });
@@ -127,6 +132,10 @@ export function PhysicsStudio() {
           });
         } else if (simId === 'wave') {
           st.t += dt;
+          const wave1 = amp * Math.sin(2 * Math.PI * freq1 * st.t);
+          const wave2 = amp * Math.sin(2 * Math.PI * freq2 * st.t);
+          st.history.push({ t: st.t, v1: wave1, v2: wave1 + wave2 });
+          if (st.history.length > 180) st.history.shift();
           setTelemetry({
             'Wave 1 Freq': `${freq1.toFixed(1)} Hz`,
             'Wave 2 Freq': `${freq2.toFixed(1)} Hz`,
@@ -228,7 +237,7 @@ export function PhysicsStudio() {
             ctx.lineWidth = 1.5;
             ctx.beginPath();
             for (let x = 0; x < w; x += 2) {
-              const y = midY - amp * 32 * Math.sin(0.03 * x * freq1 - st.t * 4);
+              const y = midY - amp * 32 * Math.sin(2 * Math.PI * freq1 * (x / 100 - st.t));
               if (x === 0) ctx.moveTo(x, y);
               else ctx.lineTo(x, y);
             }
@@ -237,7 +246,7 @@ export function PhysicsStudio() {
             ctx.strokeStyle = 'rgba(165, 180, 252, 0.45)';
             ctx.beginPath();
             for (let x = 0; x < w; x += 2) {
-              const y = midY - amp * 32 * Math.sin(0.03 * x * freq2 - st.t * 4);
+              const y = midY - amp * 32 * Math.sin(2 * Math.PI * freq2 * (x / 100 - st.t));
               if (x === 0) ctx.moveTo(x, y);
               else ctx.lineTo(x, y);
             }
@@ -247,7 +256,10 @@ export function PhysicsStudio() {
             ctx.lineWidth = 2.8;
             ctx.beginPath();
             for (let x = 0; x < w; x += 2) {
-              const y = midY - amp * 32 * (Math.sin(0.03 * x * freq1 - st.t * 4) + Math.sin(0.03 * x * freq2 - st.t * 4));
+              const y = midY - amp * 32 * (
+                Math.sin(2 * Math.PI * freq1 * (x / 100 - st.t))
+                + Math.sin(2 * Math.PI * freq2 * (x / 100 - st.t))
+              );
               if (x === 0) ctx.moveTo(x, y);
               else ctx.lineTo(x, y);
             }
@@ -298,7 +310,7 @@ export function PhysicsStudio() {
               gctx.beginPath();
               hist.forEach((pt, i) => {
                 const x = (i / Math.max(hist.length - 1, 1)) * (gw - 24) + 12;
-                const y = gh - 16 - (Math.abs(pt[key]) / maxVal) * (gh - 34);
+                const y = gh / 2 - (pt[key] / maxVal) * ((gh - 34) / 2);
                 if (i === 0) gctx.moveTo(x, y);
                 else gctx.lineTo(x, y);
               });
@@ -331,7 +343,7 @@ export function PhysicsStudio() {
     wave: {
       title: 'Wave Superposition & Beats',
       equation: 'y(x,t) = A sin(k₁x - ωt) + A sin(k₂x - ωt)',
-      note: 'Demonstrates linear wave interference; golden curve is the resultant superposition of the blue and indigo component waves.',
+      note: 'Demonstrates linear wave interference at an assumed propagation speed of 1 m/s; the golden curve is the resultant of the two component waves.',
     },
     orbit: {
       title: 'Keplerian Central-Force Orbit (Velocity Verlet)',

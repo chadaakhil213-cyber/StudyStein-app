@@ -82,6 +82,23 @@ export const StudentQuizSchema = z.object({
   derivedDifficulty: z.enum(['foundational', 'balanced', 'challenging']),
   rationale: z.string().min(1),
   questions: z.array(AssessmentQuestionSchema).min(3).max(12),
+}).superRefine((quiz, ctx) => {
+  const ids = new Set<string>();
+  quiz.questions.forEach((question, index) => {
+    if (ids.has(question.id)) {
+      ctx.addIssue({ code: 'custom', path: ['questions', index, 'id'], message: 'Question IDs must be unique.' });
+    }
+    ids.add(question.id);
+    if (
+      question.choices?.length !== 4 ||
+      !Number.isInteger(question.answerIndex) ||
+      question.answerIndex === undefined ||
+      question.answerIndex < 0 ||
+      question.answerIndex >= 4
+    ) {
+      ctx.addIssue({ code: 'custom', path: ['questions', index], message: 'Student quiz questions require four choices and one valid answer index.' });
+    }
+  });
 });
 export type StudentQuiz = z.infer<typeof StudentQuizSchema>;
 
@@ -121,7 +138,7 @@ export const AnimationPlanSchema = z.object({
     narration: z.string().min(1),
     subtitle: z.string().min(1),
     visualCaption: z.string().min(1),
-    elements: z.array(z.string()).min(1).max(8),
+    elements: z.array(z.string().trim().min(1).max(180)).min(1).max(8),
     mathExpression: z.string().optional(),
     timelineYear: z.string().optional(),
   })).min(2).max(8),

@@ -12,15 +12,19 @@ import { z } from 'zod';
 import { requireAnyUser, requireTeacher, teacherCodeMatches } from './authz.js';
 import {
   createDraftProject,
+  createStudentQuizSession,
+  consumeStudentQuizSession,
   db,
   exportDir,
   getExportRow,
   getMaterialRow,
   getProjectRow,
+  getStudentQuizSession,
   isVercel,
   listExportsForUser,
   listProjectsForUser,
   nowIso,
+  blurtingSessionsStore,
   quizAttemptsStore,
   setExportStoragePath,
   setMaterialOwner,
@@ -66,6 +70,7 @@ import {
   LessonSchema,
   outputFormats,
   SmartNotesSchema,
+  StudentQuizSchema,
   TeacherAssessmentSchema,
   type OutputFormat,
 } from './types.js';
@@ -650,6 +655,7 @@ app.get('/api/exports/:id/download', async (req, res) => {
 
 // Student Smart Notes + Series Notes + Mind Map
 app.post('/api/student/notes', generateLimiter, async (req, res) => {
+  const auth = await resolveAuthContext(req);
   const body = z.object({
     topic: z.string().max(160).optional(),
     subject: z.string().max(100).optional(),
@@ -663,6 +669,13 @@ app.post('/api/student/notes', generateLimiter, async (req, res) => {
   const input = body.data;
   if (!input.topic?.trim() && !input.materialIds.length && !input.pastedText?.trim()) {
     return res.status(400).json({ error: 'Enter a topic, upload textbook material, or paste notes.' });
+  }
+
+  for (const id of input.materialIds) {
+    const material = getMaterialRow(id);
+    if (!material || material.owner_id !== auth?.userId) {
+      return res.status(404).json({ error: 'One or more selected materials are unavailable.' });
+    }
   }
 
   const materialRows = input.materialIds.length
@@ -705,14 +718,36 @@ app.post('/api/student/notes/export', async (req, res) => {
 
 // Student Blurting (Active Recall Evaluation)
 app.post('/api/student/blurting', generateLimiter, async (req, res) => {
+  const auth = await resolveAuthContext(req);
+  const admin = auth?.userId ? getSupabaseAdmin() : null;
   const body = z.object({
     topic: z.string().trim().min(2).max(180),
     recallText: z.string().trim().min(10).max(15000),
     referenceText: z.string().max(30000).default(''),
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Write at least a few sentences from memory to evaluate your recall.' });
+  if (auth?.userId && !admin && (isVercel || process.env.NODE_ENV === 'production')) {
+    return res.status(503).json({ error: 'Persistent learning records require Supabase server credentials.' });
+  }
   try {
     const result = await evaluateBlurting(body.data);
+    if (admin && auth?.userId) {
+      const { error } = await admin.from('blurting_sessions').insert({
+        user_id: auth.userId,
+        topic: body.data.topic,
+        recall_text: body.data.recallText,
+        evaluation_json: result.evaluation,
+      });
+      if (error) return res.status(502).json({ error: 'The evaluation was generated but could not be saved to your progress record.' });
+    }
+    blurtingSessionsStore.push({
+      id: randomUUID(),
+      userId: auth?.userId,
+      topic: body.data.topic,
+      coverageScore: result.evaluation.coverageScore,
+      summary: result.evaluation.conceptualSummary,
+      createdAt: nowIso(),
+    });
     res.json(result);
   } catch (error) {
     void captureServerError(error, { route: '/api/student/blurting' });
@@ -734,7 +769,28 @@ app.post('/api/student/quiz', generateLimiter, async (req, res) => {
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Provide a topic before generating a student quiz.' });
 
-  const recent = quizAttemptsStore.filter(a => (auth?.userId ? a.userId === auth.userId : !a.userId)).slice(-3);
+  let recent = quizAttemptsStore.filter(a => a.userId === auth?.userId).slice(-3).reverse();
+  const admin = auth?.userId ? getSupabaseAdmin() : null;
+  if (admin && auth?.userId) {
+    const { data, error } = await admin
+      .from('quiz_attempts')
+      .select('score,total')
+      .eq('user_id', auth.userId)
+      .order('created_at', { ascending: false })
+      .limit(3);
+    if (error) return res.status(502).json({ error: 'Could not load recent quiz results for difficulty adaptation.' });
+    recent = (data || []).map((row, index) => ({
+      id: `saved-${index}`,
+      userId: auth.userId,
+      topic: '',
+      studyMode: 'first_time' as const,
+      derivedDifficulty: '',
+      score: row.score,
+      total: row.total,
+      weakConcepts: [],
+      createdAt: '',
+    }));
+  }
   const pastAccuracyPercent = recent.length
     ? Math.round((recent.reduce((sum, a) => sum + a.score / Math.max(a.total, 1), 0) / recent.length) * 100)
     : undefined;
@@ -744,7 +800,39 @@ app.post('/api/student/quiz', generateLimiter, async (req, res) => {
       ...body.data,
       pastAccuracyPercent,
     });
-    res.json(result);
+    const quizId = randomUUID();
+    if (auth?.userId && !admin && (isVercel || process.env.NODE_ENV === 'production')) {
+      return res.status(503).json({ error: 'Persistent quiz sessions require Supabase server credentials.' });
+    }
+    if (admin && auth?.userId) {
+      const { error } = await admin.from('student_quiz_sessions').insert({
+        id: quizId,
+        user_id: auth.userId,
+        topic: body.data.topic,
+        study_mode: result.quiz.studyMode,
+        derived_difficulty: result.quiz.derivedDifficulty,
+        quiz_json: result.quiz,
+      });
+      if (error) return res.status(502).json({ error: 'The quiz was generated but could not be saved for secure grading.' });
+    } else {
+      createStudentQuizSession({
+        id: quizId,
+        userId: auth?.userId,
+        topic: body.data.topic,
+        studyMode: result.quiz.studyMode,
+        derivedDifficulty: result.quiz.derivedDifficulty,
+        quizJson: JSON.stringify(result.quiz),
+        createdAt: nowIso(),
+      });
+    }
+    res.json({
+      quizId,
+      quiz: {
+        ...result.quiz,
+        questions: result.quiz.questions.map(({ answerIndex: _answerIndex, answerText: _answerText, explanation: _explanation, ...question }) => question),
+      },
+      provider: result.provider,
+    });
   } catch (error) {
     void captureServerError(error, { route: '/api/student/quiz' });
     res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
@@ -754,28 +842,54 @@ app.post('/api/student/quiz', generateLimiter, async (req, res) => {
 app.post('/api/student/quiz/grade', async (req, res) => {
   const auth = await resolveAuthContext(req);
   const body = z.object({
-    topic: z.string().min(1),
-    studyMode: z.enum(['first_time', 'revision']),
-    derivedDifficulty: z.string(),
-    questions: z.array(z.object({
-      id: z.string(),
-      question: z.string(),
-      choices: z.array(z.string()).optional(),
-      answerIndex: z.number().optional(),
-      answerText: z.string(),
-      explanation: z.string(),
-      concept: z.string(),
-    })),
-    answers: z.record(z.string(), z.number()),
+    quizId: z.string().uuid(),
+    answers: z.record(z.string(), z.number().int().min(0).max(3)),
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Invalid quiz submission.' });
 
-  const { topic, studyMode, derivedDifficulty, questions, answers } = body.data;
+  const admin = auth?.userId ? getSupabaseAdmin() : null;
+  if (auth?.userId && !admin && (isVercel || process.env.NODE_ENV === 'production')) {
+    return res.status(503).json({ error: 'Persistent quiz grading requires Supabase server credentials.' });
+  }
+
+  let quiz: ReturnType<typeof StudentQuizSchema.parse> | undefined;
+  let ownerId: string | undefined;
+  if (admin && auth?.userId) {
+    const { data, error } = await admin
+      .from('student_quiz_sessions')
+      .select('quiz_json,user_id')
+      .eq('id', body.data.quizId)
+      .eq('user_id', auth.userId)
+      .maybeSingle();
+    if (error) return res.status(502).json({ error: 'Could not load the quiz for grading.' });
+    if (!data) return res.status(404).json({ error: 'Quiz session not found or already submitted.' });
+    const parsedQuiz = StudentQuizSchema.safeParse(data.quiz_json);
+    if (!parsedQuiz.success) return res.status(500).json({ error: 'The saved quiz is invalid and cannot be graded.' });
+    quiz = parsedQuiz.data;
+    ownerId = data.user_id;
+  } else {
+    const session = getStudentQuizSession(body.data.quizId, auth?.userId);
+    if (!session) return res.status(404).json({ error: 'Quiz session not found or already submitted.' });
+    const parsedQuiz = StudentQuizSchema.safeParse(JSON.parse(session.quizJson));
+    if (!parsedQuiz.success) return res.status(500).json({ error: 'The saved quiz is invalid and cannot be graded.' });
+    quiz = parsedQuiz.data;
+    ownerId = session.userId;
+  }
+
+  const questions = quiz.questions;
+  const questionIds = new Set(questions.map(question => question.id));
+  if (Object.keys(body.data.answers).length !== questions.length ||
+    questions.some(question => !Object.hasOwn(body.data.answers, question.id)) ||
+    Object.keys(body.data.answers).some(id => !questionIds.has(id)) ||
+    questions.some(question => body.data.answers[question.id] >= (question.choices?.length || 0))) {
+    return res.status(400).json({ error: 'Answer every quiz question before submitting.' });
+  }
+
   let score = 0;
   const weakSet = new Set<string>();
   const breakdown = questions.map(q => {
-    const chosenIndex = answers[q.id];
-    const correct = typeof q.answerIndex === 'number' && chosenIndex === q.answerIndex;
+    const chosenIndex = body.data.answers[q.id];
+    const correct = chosenIndex === q.answerIndex;
     if (correct) score += 1;
     else weakSet.add(q.concept);
     return {
@@ -791,17 +905,35 @@ app.post('/api/student/quiz/grade', async (req, res) => {
   });
 
   const weakConcepts = Array.from(weakSet);
-  quizAttemptsStore.push({
+  const attempt = {
     id: randomUUID(),
-    userId: auth?.userId,
-    topic,
-    studyMode,
-    derivedDifficulty,
+    userId: ownerId,
+    topic: quiz.title,
+    studyMode: quiz.studyMode,
+    derivedDifficulty: quiz.derivedDifficulty,
     score,
     total: questions.length,
     weakConcepts,
     createdAt: nowIso(),
-  });
+  };
+  if (admin && auth?.userId) {
+    const { error } = await admin.from('quiz_attempts').insert({
+      user_id: auth.userId,
+      quiz_session_id: body.data.quizId,
+      topic: attempt.topic,
+      study_mode: attempt.studyMode,
+      derived_difficulty: attempt.derivedDifficulty,
+      score,
+      total: questions.length,
+      weak_concepts: weakConcepts,
+    });
+    if (error) return res.status(502).json({ error: 'Your answers were graded but could not be saved to your progress record.' });
+    const { error: deleteError } = await admin.from('student_quiz_sessions').delete().eq('id', body.data.quizId).eq('user_id', auth.userId);
+    if (deleteError) return res.status(502).json({ error: 'Your score was saved, but the quiz session could not be closed. Contact support before retrying.' });
+  } else {
+    consumeStudentQuizSession(body.data.quizId);
+  }
+  quizAttemptsStore.push(attempt);
 
   const recommendations = weakConcepts.length
     ? weakConcepts.map(c => `Revisit "${c}" in Smart Notes or practice explaining it in Blurting before retaking.`)
@@ -815,6 +947,76 @@ app.post('/api/student/quiz/grade', async (req, res) => {
     recommendations,
     breakdown,
   });
+});
+
+app.get('/api/student/progress', async (req, res) => {
+  const auth = await resolveAuthContext(req);
+  const ownerId = auth?.userId;
+  const admin = ownerId ? getSupabaseAdmin() : null;
+  if (ownerId && !admin && (isVercel || process.env.NODE_ENV === 'production')) {
+    return res.status(503).json({ error: 'Persistent learning records require Supabase server credentials.' });
+  }
+
+  let quizzes = quizAttemptsStore
+    .filter(attempt => attempt.userId === ownerId)
+    .slice(-50)
+    .reverse()
+    .map(attempt => ({
+      topic: attempt.topic,
+      score: attempt.score,
+      total: attempt.total,
+      weakConcepts: attempt.weakConcepts,
+      createdAt: attempt.createdAt,
+      evidenceType: 'quiz' as const,
+    }));
+  let blurting = blurtingSessionsStore
+    .filter(session => session.userId === ownerId)
+    .slice(-50)
+    .reverse()
+    .map(session => ({
+      topic: session.topic,
+      coverageScore: session.coverageScore,
+      summary: session.summary,
+      createdAt: session.createdAt,
+      evidenceType: 'blurting' as const,
+    }));
+
+  if (admin && ownerId) {
+    const [quizResult, blurtingResult] = await Promise.all([
+      admin.from('quiz_attempts')
+        .select('topic,score,total,weak_concepts,created_at')
+        .eq('user_id', ownerId)
+        .order('created_at', { ascending: false })
+        .limit(50),
+      admin.from('blurting_sessions')
+        .select('topic,evaluation_json,created_at')
+        .eq('user_id', ownerId)
+        .order('created_at', { ascending: false })
+        .limit(50),
+    ]);
+    if (quizResult.error || blurtingResult.error) {
+      return res.status(502).json({ error: 'Could not load your saved learning evidence.' });
+    }
+    quizzes = (quizResult.data || []).map(row => ({
+      topic: row.topic,
+      score: row.score,
+      total: row.total,
+      weakConcepts: Array.isArray(row.weak_concepts) ? row.weak_concepts as string[] : [],
+      createdAt: row.created_at,
+      evidenceType: 'quiz' as const,
+    }));
+    blurting = (blurtingResult.data || []).map(row => {
+      const evaluation = row.evaluation_json as { coverageScore?: number; conceptualSummary?: string } | null;
+      return {
+        topic: row.topic,
+        coverageScore: Number(evaluation?.coverageScore || 0),
+        summary: String(evaluation?.conceptualSummary || ''),
+        createdAt: row.created_at,
+        evidenceType: 'blurting' as const,
+      };
+    });
+  }
+  res.json({ quizzes, blurting });
 });
 
 // Teacher Quiz Creator (explicit difficulty + question count default 10)

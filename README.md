@@ -15,13 +15,13 @@
 - **Study Modes & Section Scope**: Supports **First-time learning** vs **Exam revision**, and **Entire lesson** vs **Specific section(s)** extracted automatically from uploaded textbook headings.
 - **Smart & Sequential Series Notes**: Structured summaries, definitions, worked examples, comparison tables, sequential series notes with continuity bridges, and PDF/DOCX export.
 - **Interactive Mind Map Studio**: Zoomable, pannable, collapsible SVG hierarchy tree with node inspector and SVG/PNG/HTML export.
-- **Educational Animations Studio**: Subject-aware Canvas 2D schematic animations (`Physics`, `Chemistry`, `Biology`, `Mathematics`, `Astronomy`, `History`, `Geography`, `Engineering`, `Technology`, `General`), live subtitles, optional narration, and WebM recording export.
-- **3D Anatomy & Science Studio**: Interactive Three.js WebGL models (**Human Heart**, **Human Brain**, **Eukaryotic Cell**, **Respiratory Lungs**) with raycasted clicking, exploded view slider, cardiac/breathing animation, and PNG snapshot export.
-- **Physics Simulation Lab**: Real-time numerical RK4 Pendulum, Drag/Ideal Projectile, Wave Superposition, and Verlet Planetary Orbit simulations with live plots and model boundary notes.
+- **Educational Animations Studio**: AI-generated scene plans rendered with a generic sequence canvas, live subtitles, optional narration, and WebM recording export. Generation requires a configured AI provider; there is no demo-content fallback.
+- **3D Anatomy & Physics Studios**: Interactive prototype studios. Their anatomy models and physics scenarios are still fixed presets, not AI-generated topic-specific specifications.
 - **Video & Research Discovery**: Official YouTube Data API v3 search and OpenAlex scholarly papers search.
 - **AI Call & Doubt Session**: Voice push-to-talk (Deepgram / Groq Whisper STT -> Tutor -> ElevenLabs/Browser TTS) with full text fallback.
 - **Blurting Active Recall**: Evaluates student memory dumps for conceptual coverage, missing ideas, misconceptions, and revision targets.
-- **Adaptive Student Knowledge Quiz**: Difficulty is derived strictly server-side from study mode, material complexity, and recent quiz accuracy (no manual student difficulty selector in UI or API).
+- **Adaptive Student Knowledge Quiz & Progress Record**: Server-derived difficulty, server-authoritative grading, and recorded quiz/blurting evidence. Opening a page is not treated as mastery.
+- **Problem Visualization Panel**: Not implemented yet.
 
 ### Admin Workspace
 - Intentionally renders **"Not Configured Yet"** with no placeholder metrics or fake controls.

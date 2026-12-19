@@ -2,11 +2,13 @@
 
 All external APIs are orchestrated server-side in `server/ai.ts`, `server/providers.ts`, `server/supabase.ts`, and `server/sentry.ts`.
 
+Structured AI generation retries once when returned JSON fails parsing or its Zod schema, sending concise validation feedback. It then falls back to the next configured provider; the UI must surface failure rather than substitute sample content.
+
 | Provider | Env Variable(s) | Purpose & Implementation |
 |---|---|---|
 | **Google Gemini** | `GEMINI_API_KEY`, `GEMINI_MODEL` | Primary structured generator via `@google/genai` `ai.interactions.create` (default `gemini-4-hydrogen`). |
 | **Groq** | `GROQ_API_KEY`, `GROQ_MODEL` | Low-latency Llama 3.3 fallback for lessons/notes/quizzes + Whisper `whisper-large-v3-turbo` STT fallback. |
-| **OpenRouter** | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Multi-model OpenAI-compatible fallback (`HTTP-Referer` & `X-Title` headers). |
+| **OpenRouter** | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Multi-model OpenAI-compatible fallback (`HTTP-Referer` & `X-Title` headers); configured model must end with `:free`. |
 | **Mistral AI** | `MISTRAL_API_KEY`, `MISTRAL_MODEL` | Open-weights European LLM fallback (`api.mistral.ai/v1`). |
 | **NVIDIA NIM** | `NVIDIA_API_KEY`, `NVIDIA_MODEL` | Accelerated NIM chat completion fallback (`integrate.api.nvidia.com/v1`). |
 | **Hugging Face** | `HF_TOKEN` or `HUGGINGFACE_API_KEY`, `HUGGINGFACE_MODEL` | Router inference fallback (`router.huggingface.co/v1`). |
