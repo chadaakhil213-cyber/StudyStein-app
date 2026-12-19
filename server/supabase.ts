@@ -98,6 +98,17 @@ export async function uploadToSupabaseStorage(
   return `${bucket}/${objectPath}`;
 }
 
+export async function deleteSupabaseUpload(storagePath: string): Promise<void> {
+  const admin = getSupabaseAdmin();
+  const prefix = 'studystein-uploads/';
+  if (!admin) throw new Error('Supabase Storage deletion requires server credentials.');
+  if (!storagePath.startsWith(prefix) || storagePath.length === prefix.length) {
+    throw new Error('The saved upload path is invalid.');
+  }
+  const { error } = await admin.storage.from('studystein-uploads').remove([storagePath.slice(prefix.length)]);
+  if (error) throw new Error('Supabase Storage could not delete the uploaded material.');
+}
+
 export async function createSupabaseDownloadUrl(bucket: string, objectPath: string, expiresInSec = 300): Promise<string | null> {
   const admin = getSupabaseAdmin();
   if (!admin) return null;

@@ -176,48 +176,66 @@ export async function searchOpenAlex(query: string): Promise<{ papers: OpenAlexP
   return { papers, source: 'OpenAlex API' };
 }
 
-export async function transcribeAudio(bytes: Buffer, mimeType: string, originalName: string): Promise<{ text: string; provider: string }> {
+export async function transcribeAudio(bytes: Buffer, mimeType: string): Promise<{ text: string; provider: string }> {
+  const failures: string[] = [];
   if (process.env.DEEPGRAM_API_KEY) {
-    const response = await fetch('https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true', {
-      method: 'POST',
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        authorization: `Token ${process.env.DEEPGRAM_API_KEY}`,
-        'content-type': mimeType || 'audio/webm',
-      },
-      body: new Uint8Array(bytes),
-    });
-    if (response.ok) {
-      const data = await response.json() as {
-        results?: { channels?: Array<{ alternatives?: Array<{ transcript?: string }> }> };
-      };
-      const text = data.results?.channels?.[0]?.alternatives?.[0]?.transcript?.trim() || '';
-      if (text) return { text, provider: 'deepgram' };
+    try {
+      const response = await fetch('https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true', {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          authorization: `Token ${process.env.DEEPGRAM_API_KEY}`,
+          'content-type': mimeType || 'audio/webm',
+        },
+        body: new Uint8Array(bytes),
+      });
+      if (!response.ok) {
+        failures.push(`Deepgram returned HTTP ${response.status}`);
+      } else {
+        const data = await response.json() as {
+          results?: { channels?: Array<{ alternatives?: Array<{ transcript?: string }> }> };
+        };
+        const text = data.results?.channels?.[0]?.alternatives?.[0]?.transcript?.trim() || '';
+        if (text) return { text, provider: 'deepgram' };
+        failures.push('Deepgram returned no transcript');
+      }
+    } catch (error) {
+      failures.push(`Deepgram ${error instanceof Error && error.name === 'TimeoutError' ? 'timed out' : 'request failed'}`);
     }
   }
 
   if (process.env.GROQ_API_KEY) {
-    const form = new FormData();
-    form.append('file', new Blob([new Uint8Array(bytes)], { type: mimeType || 'audio/webm' }), originalName || 'speech.webm');
-    form.append('model', 'whisper-large-v3-turbo');
-    const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST',
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: { authorization: `Bearer ${process.env.GROQ_API_KEY}` },
-      body: form,
-    });
-    if (response.ok) {
-      const data = await response.json() as { text?: string };
-      const text = data.text?.trim() || '';
-      if (text) return { text, provider: 'groq-whisper' };
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([new Uint8Array(bytes)], { type: mimeType || 'audio/webm' }), 'speech.webm');
+      form.append('model', 'whisper-large-v3-turbo');
+      const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+        body: form,
+      });
+      if (!response.ok) {
+        failures.push(`Groq Whisper returned HTTP ${response.status}`);
+      } else {
+        const data = await response.json() as { text?: string };
+        const text = data.text?.trim() || '';
+        if (text) return { text, provider: 'groq-whisper' };
+        failures.push('Groq Whisper returned no transcript');
+      }
+    } catch (error) {
+      failures.push(`Groq Whisper ${error instanceof Error && error.name === 'TimeoutError' ? 'timed out' : 'request failed'}`);
     }
   }
 
+  if (failures.length) {
+    throw new Error(`Speech transcription failed (${failures.join('; ')}). Try browser speech recognition or text input.`);
+  }
   throw new Error('Speech transcription requires DEEPGRAM_API_KEY or GROQ_API_KEY, or use the browser speech/text input.');
 }
 
 export async function getVoiceCapabilities() {
-  const hasElevenLabs = Boolean(process.env.ELEVENLABS_API_KEY);
+  let hasElevenLabs = Boolean(process.env.ELEVENLABS_API_KEY);
   const hasDeepgram = Boolean(process.env.DEEPGRAM_API_KEY);
   const hasGroqStt = Boolean(process.env.GROQ_API_KEY);
   const voices: VoiceOption[] = [];
@@ -238,7 +256,9 @@ export async function getVoiceCapabilities() {
             labels?: { accent?: string; language?: string; description?: string };
           }>;
         };
+        if (!Array.isArray(data.voices)) throw new Error('ElevenLabs returned an invalid voice list.');
         for (const v of (data.voices || []).slice(0, 24)) {
+          if (!v || typeof v.voice_id !== 'string' || typeof v.name !== 'string') continue;
           voices.push({
             id: v.voice_id,
             name: v.name,
@@ -249,9 +269,9 @@ export async function getVoiceCapabilities() {
             provider: 'elevenlabs',
           });
         }
-      }
+      } else hasElevenLabs = false;
     } catch {
-      // Fall back gracefully if ElevenLabs voice list lookup fails temporarily.
+      hasElevenLabs = false;
     }
   }
 
@@ -285,7 +305,7 @@ export async function synthesizeWithElevenLabs(input: {
   if (!apiKey) {
     throw new Error('ElevenLabs is not configured. Add ELEVENLABS_API_KEY on the server or use browser voice playback.');
   }
-  const voiceId = (input.voiceId || 'EXAVITQu4vr4xnSDxMaL').replace(/[^a-zA-Z0-9_-]/g, '');
+  const voiceId = (input.voiceId || process.env.ELEVENLABS_VOICE_ID || 'EXAVITQu4vr4xnSDxMaL').replace(/[^a-zA-Z0-9_-]/g, '');
   const modelId = process.env.ELEVENLABS_MODEL || 'eleven_multilingual_v2';
 
   const response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
@@ -313,6 +333,9 @@ export async function synthesizeWithElevenLabs(input: {
     throw new Error(`ElevenLabs returned HTTP ${response.status}`);
   }
   const arrayBuf = await response.arrayBuffer();
+  if (arrayBuf.byteLength === 0) {
+    throw new Error('ElevenLabs returned an empty audio response.');
+  }
   return { audio: Buffer.from(arrayBuf), contentType: 'audio/mpeg' };
 }
 
@@ -341,9 +364,11 @@ export async function sendEmailWithResend(input: {
     }),
   });
   if (!response.ok) {
-    const errBody = await response.text().catch(() => '');
-    throw new Error(`Resend returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 120)}` : ''}`);
+    throw new Error(`Resend returned HTTP ${response.status}`);
   }
   const data = await response.json() as { id?: string };
-  return { id: data.id || 'sent' };
+  if (typeof data.id !== 'string' || !data.id.trim()) {
+    throw new Error('Resend returned an invalid success response.');
+  }
+  return { id: data.id };
 }

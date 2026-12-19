@@ -37,3 +37,14 @@
 | Final production build | `npm run build` | **PASS** | Main entry 260.60 kB (80.21 kB gzip); largest shared studio chunk 632.53 kB (162.25 kB gzip), with Vite's >500 kB advisory warning. |
 | Dependency audit | `npm audit --audit-level=low` | **PASS (0 vulnerabilities)** | No dependency manifest changes were made. |
 | Supabase/Gemini/OpenRouter live verification | Not run | **BLOCKED** | Credentials were absent. No migration or external API call was attempted. |
+
+## Visual Learning Mission Verification — Current Work
+
+| Check | Command | Result | Notes |
+|---|---|---|---|
+| TypeScript checks | `npm run typecheck` | **PASS** | Server and client checks exited `0`. |
+| Unit tests | `npm test` | **PASS (64/64)** | 8 files passed, including bounded 3D/simulation schemas, deterministic pendulum/projectile/orbit equations, structured-generation context retry, and rejection of an invalid OCR image signature. |
+| Production build | `npm run build` | **PASS** | Server compile and Vite build succeeded. Existing VoiceStudio chunk remains above 500 kB (661.59 kB minified); Vite emitted its advisory warning. |
+| Desktop/mobile E2E | `npm run test:e2e` | **PASS (16/16)** | Includes fixture-driven 3D scene interaction, simulation model/parameter selection, editable OCR text flow, and full-sequence WebM download. AI/OCR responses were stubbed. |
+| Production dependency audit | `npm audit --omit=dev --audit-level=low` | **PASS (0 vulnerabilities)** | No dependencies were added. |
+| Live AI, OCR, Supabase, migration, and deployment checks | Not run | **NOT VERIFIED** | Provider credentials and a configured staging Supabase project were not available. |

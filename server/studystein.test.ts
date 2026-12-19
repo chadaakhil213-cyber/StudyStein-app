@@ -79,6 +79,24 @@ describe('StudyStein platform APIs, schemas, and security checks', () => {
     }
   });
 
+  it('rejects image uploads whose file signature does not match their declared type', async () => {
+    const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+      const listeningServer = app.listen(0, '127.0.0.1', () => resolve(listeningServer));
+    });
+    try {
+      const form = new FormData();
+      form.append('image', new Blob(['not a PNG'], { type: 'image/png' }), 'question.png');
+      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/problem/ocr`, {
+        method: 'POST',
+        body: form,
+      });
+      expect(response.status).toBe(400);
+      expect((await response.json()).error).toContain('does not match');
+    } finally {
+      await new Promise(resolve => server.close(() => resolve(undefined)));
+    }
+  });
+
   it('retries once with schema feedback when a provider returns invalid structured output', async () => {
     process.env.AI_PROVIDER_ORDER = 'groq';
     process.env.GROQ_API_KEY = 'test-key';

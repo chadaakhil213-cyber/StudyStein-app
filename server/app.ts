@@ -37,6 +37,8 @@ import {
   generateDiagramVisual,
   generateLesson,
   generateProblemVisualization,
+  generateScene3DSpec,
+  generateSimulationSpec,
   generateSmartNotes,
   generateStudentQuiz,
   generateTeacherAssessment,
@@ -61,6 +63,7 @@ import {
 import { captureServerError } from './sentry.js';
 import {
   createSupabaseDownloadUrl,
+  deleteSupabaseUpload,
   getSupabaseAdmin,
   getSupabaseAnon,
   resolveAuthContext,
@@ -146,7 +149,29 @@ const upload = multer({
 const audioUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 15 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const mimeType = file.mimetype.split(';', 1)[0].toLowerCase();
+    if (!['audio/webm', 'audio/ogg', 'audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp4', 'audio/aac'].includes(mimeType)) {
+      return cb(new Error('Unsupported audio type.'));
+    }
+    cb(null, true);
+  },
 });
+
+function audioSignatureMatches(bytes: Buffer, mimeType: string): boolean {
+  const mime = mimeType.split(';', 1)[0].toLowerCase();
+  if (mime === 'audio/webm') return bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+  if (mime === 'audio/ogg') return bytes.subarray(0, 4).toString() === 'OggS';
+  if (mime === 'audio/wav' || mime === 'audio/x-wav') {
+    return bytes.subarray(0, 4).toString() === 'RIFF' && bytes.subarray(8, 12).toString() === 'WAVE';
+  }
+  if (mime === 'audio/mpeg') {
+    return bytes.subarray(0, 3).toString() === 'ID3' || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0);
+  }
+  if (mime === 'audio/mp4') return bytes.subarray(4, 8).toString() === 'ftyp';
+  if (mime === 'audio/aac') return bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0;
+  return false;
+}
 
 const createSchema = z.object({
   projectId: z.string().uuid().optional(),
@@ -391,7 +416,7 @@ app.use('/api/teacher', requireTeacher);
 app.use('/api/share', requireTeacher);
 
 // Material upload & heading extraction
-app.post('/api/materials/upload', upload.array('files', 10), async (req, res) => {
+app.post('/api/materials/upload', requireAnyUser, upload.array('files', 10), async (req, res) => {
   const auth = await resolveAuthContext(req);
   const files = (req.files || []) as Express.Multer.File[];
   if (!files.length) return res.status(400).json({ error: 'Choose at least one supported file.' });
@@ -479,23 +504,52 @@ app.post('/api/materials/upload', upload.array('files', 10), async (req, res) =>
   });
 });
 
-app.delete('/api/materials/:id', async (req, res) => {
+app.post('/api/problem/ocr', requireAnyUser, generateLimiter, upload.single('image'), async (req, res) => {
+  const file = req.file;
+  if (!file) return res.status(400).json({ error: 'Choose a PNG or JPEG image containing the problem.' });
+  try {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const bytes = fs.readFileSync(file.path);
+    const isPng = ext === '.png' && file.mimetype === 'image/png' && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const isJpeg = ['.jpg', '.jpeg'].includes(ext) && file.mimetype === 'image/jpeg' && bytes[0] === 0xff && bytes[1] === 0xd8;
+    if (!isPng && !isJpeg) {
+      return res.status(400).json({ error: 'The image content does not match a supported PNG or JPEG file.' });
+    }
+    const extracted = await extractMaterial(bytes, file.mimetype, file.originalname);
+    res.json({ text: extracted.text.slice(0, 5000), method: extracted.method });
+  } catch (error) {
+    res.status(422).json({ error: errorMessage(error) });
+  } finally {
+    fs.rmSync(file.path, { force: true });
+  }
+});
+
+app.delete('/api/materials/:id', requireAnyUser, async (req, res) => {
   const auth = await resolveAuthContext(req);
-  const materialRow = getMaterialRow(req.params.id);
-  const material = db.prepare('SELECT id,stored_name FROM materials WHERE id=?').get(req.params.id) as { id: string; stored_name: string } | undefined;
+  const materialId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
+  const materialRow = getMaterialRow(materialId);
+  const material = db.prepare('SELECT id,stored_name FROM materials WHERE id=?').get(materialId) as { id: string; stored_name: string } | undefined;
   if (!material || !materialRow) return res.status(404).json({ error: 'Material not found.' });
-  if (materialRow.owner_id && materialRow.owner_id !== auth?.userId) {
+  if (materialRow.owner_id !== auth?.userId) {
     return res.status(403).json({ error: 'You do not have permission to delete this material.' });
   }
   const storedPath = path.resolve(uploadDir, path.basename(material.stored_name));
   if (!storedPath.startsWith(path.resolve(uploadDir) + path.sep)) return res.status(403).json({ error: 'Material path is not permitted.' });
+  if (materialRow.storage_path) {
+    try {
+      await deleteSupabaseUpload(materialRow.storage_path);
+    } catch (error) {
+      void captureServerError(error, { route: '/api/materials/:id' });
+      return res.status(502).json({ error: 'The uploaded file could not be deleted from secure storage. Try again later.' });
+    }
+  }
   db.prepare('DELETE FROM materials WHERE id=?').run(material.id);
   fs.rmSync(storedPath, { force: true });
   res.json({ ok: true });
 });
 
 // Teacher/Shared lesson generation + exports
-app.post('/api/generate', generateLimiter, async (req, res) => {
+app.post('/api/generate', requireTeacher, generateLimiter, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Check the lesson details and choose at least one output.', details: parsed.error.flatten() });
@@ -508,12 +562,16 @@ app.post('/api/generate', generateLimiter, async (req, res) => {
   }
 
   const materialRows = input.materialIds.length
-    ? (db.prepare(`SELECT id,project_id,original_name,extracted_text,page_count FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; project_id: string; original_name: string; extracted_text: string; page_count: number }>)
+    ? (db.prepare(`SELECT id,project_id,owner_id,extracted_text,page_count FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; project_id: string; owner_id?: string; extracted_text: string; page_count: number }>)
     : [];
   if (materialRows.length !== input.materialIds.length) return res.status(400).json({ error: 'One or more selected materials are unavailable.' });
+  if (materialRows.some(item => item.owner_id !== auth?.userId)) return res.status(404).json({ error: 'One or more selected materials are unavailable.' });
   if (input.projectId && materialRows.some(item => item.project_id !== input.projectId)) return res.status(403).json({ error: 'A material belongs to a different project.' });
 
-  const sourceText = [input.pastedText ? `[Teacher-provided text]\n${input.pastedText}` : '', ...materialRows.map(item => `[Source: ${item.original_name}]\n${item.extracted_text}`)].filter(Boolean).join('\n\n').slice(0, 42000);
+  const sourceText = [
+    input.pastedText ? `[Teacher-provided text]\n${input.pastedText}` : '',
+    ...materialRows.map((item, index) => `[Source ${index + 1}]\n${item.extracted_text}`),
+  ].filter(Boolean).join('\n\n').slice(0, 42000);
   try {
     const generated = await generateLesson({
       topic: input.topic,
@@ -554,7 +612,7 @@ app.post('/api/generate', generateLimiter, async (req, res) => {
   }
 });
 
-app.get('/api/projects', async (req, res) => {
+app.get('/api/projects', requireAnyUser, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const projects = listProjectsForUser(auth?.userId).map(p => ({
     id: p.id,
@@ -570,13 +628,14 @@ app.get('/api/projects', async (req, res) => {
   res.json({ projects });
 });
 
-app.get('/api/projects/:id', async (req, res) => {
+app.get('/api/projects/:id', requireAnyUser, async (req, res) => {
   const auth = await resolveAuthContext(req);
-  const project = rowProject(req.params.id);
-  if (!project || !assertProjectOwnership(req.params.id, auth?.userId)) {
+  const projectId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
+  const project = rowProject(projectId);
+  if (!project || !assertProjectOwnership(projectId, auth?.userId)) {
     return res.status(404).json({ error: 'Project not found.' });
   }
-  const materialList = (db.prepare('SELECT id,original_name,mime_type,byte_size,extracted_text,extraction_method,page_count,created_at FROM materials WHERE project_id=? ORDER BY created_at').all(req.params.id) as Array<Record<string, unknown>>).map(m => ({
+  const materialList = (db.prepare('SELECT id,original_name,mime_type,byte_size,extracted_text,extraction_method,page_count,created_at FROM materials WHERE project_id=? ORDER BY created_at').all(projectId) as Array<Record<string, unknown>>).map(m => ({
     ...m,
     headings: extractHeadings(String(m.extracted_text || '')),
   }));
@@ -587,7 +646,7 @@ app.get('/api/projects/:id', async (req, res) => {
       lesson_json: undefined,
     },
     materials: materialList,
-    exports: rowsExports(req.params.id),
+    exports: rowsExports(projectId),
   });
 });
 
@@ -622,17 +681,18 @@ app.post('/api/projects/:id/exports', requireTeacher, async (req, res) => {
   }
 });
 
-app.get('/api/exports', async (req, res) => {
+app.get('/api/exports', requireAnyUser, async (req, res) => {
   const auth = await resolveAuthContext(req);
   res.json({ exports: rowsExports(undefined, auth?.userId) });
 });
 
-app.get('/api/exports/:id/download', async (req, res) => {
+app.get('/api/exports/:id/download', requireAnyUser, async (req, res) => {
   const auth = await resolveAuthContext(req);
-  const exportRow = getExportRow(req.params.id);
-  const item = db.prepare('SELECT file_name,file_path,status,format FROM exports WHERE id=?').get(req.params.id) as { file_name: string; file_path: string; status: string; format: string } | undefined;
+  const exportId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
+  const exportRow = getExportRow(exportId);
+  const item = db.prepare('SELECT file_name,file_path,status,format FROM exports WHERE id=?').get(exportId) as { file_name: string; file_path: string; status: string; format: string } | undefined;
   if (!item || item.status !== 'complete') return res.status(404).json({ error: 'Completed export not found.' });
-  if (exportRow?.owner_id && exportRow.owner_id !== auth?.userId) {
+  if (!exportRow || exportRow.owner_id !== auth?.userId) {
     return res.status(403).json({ error: 'You do not have permission to download this export.' });
   }
 
@@ -655,7 +715,7 @@ app.get('/api/exports/:id/download', async (req, res) => {
 });
 
 // Student Smart Notes + Series Notes + Mind Map
-app.post('/api/student/notes', generateLimiter, async (req, res) => {
+app.post('/api/student/notes', requireAnyUser, generateLimiter, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const body = z.object({
     topic: z.string().max(160).optional(),
@@ -680,9 +740,9 @@ app.post('/api/student/notes', generateLimiter, async (req, res) => {
   }
 
   const materialRows = input.materialIds.length
-    ? (db.prepare(`SELECT id,original_name,extracted_text FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; original_name: string; extracted_text: string }>)
+    ? (db.prepare(`SELECT id,extracted_text FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; extracted_text: string }>)
     : [];
-  const sourceText = [input.pastedText || '', ...materialRows.map(m => `[Source: ${m.original_name}]\n${m.extracted_text}`)].filter(Boolean).join('\n\n');
+  const sourceText = [input.pastedText || '', ...materialRows.map((material, index) => `[Source ${index + 1}]\n${material.extracted_text}`)].filter(Boolean).join('\n\n');
 
   try {
     const result = await generateSmartNotes({
@@ -701,7 +761,7 @@ app.post('/api/student/notes', generateLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/student/notes/export', async (req, res) => {
+app.post('/api/student/notes/export', requireAnyUser, async (req, res) => {
   const body = z.object({
     format: z.enum(['pdf', 'docx']),
     notes: SmartNotesSchema,
@@ -718,7 +778,7 @@ app.post('/api/student/notes/export', async (req, res) => {
 });
 
 // Student Blurting (Active Recall Evaluation)
-app.post('/api/student/problem-visualization', generateLimiter, async (req, res) => {
+app.post('/api/student/problem-visualization', requireAnyUser, generateLimiter, async (req, res) => {
   const body = z.object({
     problemText: z.string().trim().min(10).max(5000),
     subject: z.string().trim().min(1).max(100).default('General'),
@@ -738,7 +798,7 @@ app.post('/api/student/problem-visualization', generateLimiter, async (req, res)
 });
 
 // Student Blurting (Active Recall Evaluation)
-app.post('/api/student/blurting', generateLimiter, async (req, res) => {
+app.post('/api/student/blurting', requireAnyUser, generateLimiter, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const admin = auth?.userId ? getSupabaseAdmin() : null;
   const body = z.object({
@@ -777,7 +837,7 @@ app.post('/api/student/blurting', generateLimiter, async (req, res) => {
 });
 
 // Student Quiz — CRITICAL RULE: No user-selectable difficulty allowed!
-app.post('/api/student/quiz', generateLimiter, async (req, res) => {
+app.post('/api/student/quiz', requireAnyUser, generateLimiter, async (req, res) => {
   const auth = await resolveAuthContext(req);
   if ('difficulty' in (req.body || {}) || 'intensity' in (req.body || {})) {
     return res.status(400).json({ error: 'Student quiz difficulty is selected automatically by StudyStein.' });
@@ -860,7 +920,7 @@ app.post('/api/student/quiz', generateLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/student/quiz/grade', async (req, res) => {
+app.post('/api/student/quiz/grade', requireAnyUser, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const body = z.object({
     quizId: z.string().uuid(),
@@ -996,7 +1056,7 @@ app.post('/api/student/quiz/grade', async (req, res) => {
   res.json(gradeResult);
 });
 
-app.get('/api/student/progress', async (req, res) => {
+app.get('/api/student/progress', requireAnyUser, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const ownerId = auth?.userId;
   const admin = ownerId ? getSupabaseAdmin() : null;
@@ -1067,7 +1127,7 @@ app.get('/api/student/progress', async (req, res) => {
 });
 
 // Teacher Quiz Creator (explicit difficulty + question count default 10)
-app.post('/api/teacher/quiz', generateLimiter, async (req, res) => {
+app.post('/api/teacher/quiz', requireTeacher, generateLimiter, async (req, res) => {
   const body = z.object({
     topic: z.string().trim().min(2).max(180),
     subject: z.string().max(100).optional(),
@@ -1087,7 +1147,7 @@ app.post('/api/teacher/quiz', generateLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/teacher/quiz/export', async (req, res) => {
+app.post('/api/teacher/quiz/export', requireTeacher, async (req, res) => {
   const body = z.object({
     format: z.enum(['pdf', 'docx']),
     assessment: TeacherAssessmentSchema,
@@ -1104,7 +1164,41 @@ app.post('/api/teacher/quiz/export', async (req, res) => {
 });
 
 // Animation & Diagram Studios
-app.post('/api/animation/plan', generateLimiter, async (req, res) => {
+app.post('/api/visualizations/3d/spec', requireAnyUser, generateLimiter, async (req, res) => {
+  const body = z.object({
+    topic: z.string().trim().min(2).max(180),
+    subject: z.string().trim().min(2).max(80),
+    grade: z.string().trim().min(1).max(40),
+    sourceText: z.string().max(18000).default(''),
+  }).safeParse(req.body);
+  if (!body.success) return res.status(400).json({ error: 'Provide a topic, subject, grade, and optional study context.' });
+  try {
+    const result = await generateScene3DSpec(body.data);
+    res.json(result);
+  } catch (error) {
+    void captureServerError(error, { route: '/api/visualizations/3d/spec' });
+    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
+  }
+});
+
+app.post('/api/simulations/spec', requireAnyUser, generateLimiter, async (req, res) => {
+  const body = z.object({
+    topic: z.string().trim().min(2).max(180),
+    subject: z.string().trim().min(2).max(80),
+    grade: z.string().trim().min(1).max(40),
+    sourceText: z.string().max(16000).default(''),
+  }).safeParse(req.body);
+  if (!body.success) return res.status(400).json({ error: 'Provide a topic, subject, grade, and optional study context.' });
+  try {
+    const result = await generateSimulationSpec(body.data);
+    res.json(result);
+  } catch (error) {
+    void captureServerError(error, { route: '/api/simulations/spec' });
+    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
+  }
+});
+
+app.post('/api/animation/plan', requireAnyUser, generateLimiter, async (req, res) => {
   const body = z.object({
     topic: z.string().trim().min(2).max(180),
     subject: z.string().trim().min(2).max(80).default('Physics'),
@@ -1121,7 +1215,7 @@ app.post('/api/animation/plan', generateLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/diagrams/generate', generateLimiter, async (req, res) => {
+app.post('/api/diagrams/generate', requireAnyUser, generateLimiter, async (req, res) => {
   const body = z.object({
     topic: z.string().trim().min(2).max(180),
     diagramType: z.string().trim().min(2).max(80).default('Process Cycle'),
@@ -1138,7 +1232,7 @@ app.post('/api/diagrams/generate', generateLimiter, async (req, res) => {
 });
 
 // Doubt Session & AI Tutor
-app.post('/api/tutor', async (req, res) => {
+app.post('/api/tutor', requireAnyUser, generateLimiter, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const body = z.object({
     projectId: z.string().uuid().optional(),
@@ -1164,7 +1258,12 @@ app.post('/api/tutor', async (req, res) => {
     topic = String(project.title);
     grade = String(project.grade || '');
     groundedOn = sources.map(x => x.original_name);
-    sourceText = [lesson.overview || '', ...(lesson.keyConcepts || []).map(x => `${x.term}: ${x.explanation}`), ...sources.map(x => `[Source: ${x.original_name}] ${x.extracted_text}`), sourceText].filter(Boolean).join('\n\n');
+    sourceText = [
+      lesson.overview || '',
+      ...(lesson.keyConcepts || []).map(x => `${x.term}: ${x.explanation}`),
+      ...sources.map((source, index) => `[Source ${index + 1}] ${source.extracted_text}`),
+      sourceText,
+    ].filter(Boolean).join('\n\n');
   }
 
   try {
@@ -1182,12 +1281,12 @@ app.post('/api/tutor', async (req, res) => {
 });
 
 // Voice Services (ElevenLabs, Deepgram, Groq Whisper, Browser fallback capabilities)
-app.get('/api/voice/capabilities', async (_req, res) => {
+app.get('/api/voice/capabilities', requireAnyUser, async (_req, res) => {
   const caps = await getVoiceCapabilities();
   res.json(caps);
 });
 
-app.post('/api/voice/speak', async (req, res) => {
+app.post('/api/voice/speak', requireAnyUser, generateLimiter, async (req, res) => {
   const body = z.object({
     text: z.string().trim().min(1).max(3500),
     voiceId: z.string().max(120).optional(),
@@ -1206,10 +1305,13 @@ app.post('/api/voice/speak', async (req, res) => {
   }
 });
 
-app.post('/api/voice/transcribe', audioUpload.single('audio'), async (req, res) => {
+app.post('/api/voice/transcribe', requireAnyUser, generateLimiter, audioUpload.single('audio'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Attach an audio recording to transcribe.' });
+  if (!audioSignatureMatches(req.file.buffer, req.file.mimetype)) {
+    return res.status(400).json({ error: 'The uploaded audio content does not match its media type.' });
+  }
   try {
-    const result = await transcribeAudio(req.file.buffer, req.file.mimetype, req.file.originalname);
+    const result = await transcribeAudio(req.file.buffer, req.file.mimetype);
     res.json(result);
   } catch (error) {
     res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
@@ -1217,7 +1319,7 @@ app.post('/api/voice/transcribe', audioUpload.single('audio'), async (req, res) 
 });
 
 // Discovery: YouTube Data API v3 + OpenAlex
-app.get('/api/youtube', async (req, res) => {
+app.get('/api/youtube', requireAnyUser, async (req, res) => {
   const query = String(req.query.q || '').trim().slice(0, 180);
   if (query.length < 2) return res.status(400).json({ error: 'Enter a topic to search for educational videos.' });
   const cacheKey = `yt:${query.toLowerCase()}`;
@@ -1233,7 +1335,7 @@ app.get('/api/youtube', async (req, res) => {
   }
 });
 
-app.get('/api/openalex', async (req, res) => {
+app.get('/api/openalex', requireAnyUser, async (req, res) => {
   const query = String(req.query.q || '').trim().slice(0, 180);
   if (query.length < 2) return res.status(400).json({ error: 'Enter a topic to search OpenAlex academic works.' });
   const cacheKey = `oa:${query.toLowerCase()}`;
@@ -1249,7 +1351,7 @@ app.get('/api/openalex', async (req, res) => {
 });
 
 // Transactional email sharing (Resend)
-app.post('/api/share/email', async (req, res) => {
+app.post('/api/share/email', requireTeacher, async (req, res) => {
   const body = z.object({
     to: z.string().email(),
     subject: z.string().trim().min(2).max(160),

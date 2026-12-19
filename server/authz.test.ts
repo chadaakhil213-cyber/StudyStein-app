@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { teacherCodeMatches } from './authz.js';
 import { StudentQuizSchema } from './types.js';
+import { createDraftProject, db, setMaterialOwner } from './db.js';
+import { randomUUID } from 'node:crypto';
 
 const mocks = vi.hoisted(() => ({
   profiles: new Map<string, string>(),
@@ -8,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   quizSessions: new Map<string, Record<string, unknown>>(),
   quizAttempts: new Map<string, Record<string, unknown>>(),
   failQuizSessionDelete: false,
+  deleteSupabaseUpload: vi.fn(),
   supabaseStatus: vi.fn(),
   resolveAuthContext: vi.fn(),
   signUp: vi.fn(),
@@ -22,6 +25,7 @@ vi.mock('./supabase.js', () => ({
   getSupabaseAnon: () => ({ auth: { signUp: mocks.signUp, signInWithPassword: mocks.signInWithPassword } }),
   getSupabaseAdmin: () => ({ from: mocks.from }),
   createSupabaseDownloadUrl: vi.fn(),
+  deleteSupabaseUpload: mocks.deleteSupabaseUpload,
   uploadToSupabaseStorage: vi.fn(),
 }));
 
@@ -53,6 +57,7 @@ describe('authorization gates and teacher signup', () => {
     mocks.quizSessions.clear();
     mocks.quizAttempts.clear();
     mocks.failQuizSessionDelete = false;
+    mocks.deleteSupabaseUpload.mockReset().mockResolvedValue(undefined);
     mocks.supabaseStatus.mockReturnValue({ authEnabled: true, configured: true, storageEnabled: true });
     mocks.resolveAuthContext.mockImplementation(async (req: { headers: { authorization?: string } }) => {
       const token = req.headers.authorization?.replace(/^Bearer /, '');
@@ -186,6 +191,94 @@ describe('authorization gates and teacher signup', () => {
     const retry = await send('/api/student/quiz/grade', { method: 'POST', token: 'student-token', body });
     expect(retry.response.status).toBe(200);
     expect(retry.body).toMatchObject({ score: 1, total: 3, percentage: 33 });
+  });
+
+  it('blocks teacher lesson generation from using another account’s material', async () => {
+    const projectId = createDraftProject('Private lesson', 'student-id', 'student');
+    const materialId = randomUUID();
+    db.prepare('INSERT INTO materials (id,project_id,original_name,stored_name,mime_type,byte_size,extracted_text,extraction_method,page_count,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(materialId, projectId, 'private.pdf', 'private.pdf', 'application/pdf', 100, 'Private source text.', 'test fixture', 1, new Date().toISOString());
+    setMaterialOwner(materialId, 'student-id');
+    try {
+      const { response, body } = await send('/api/generate', {
+        method: 'POST',
+        token: 'teacher-token',
+        body: { prompt: 'Create a lesson from this source.', materialIds: [materialId], outputs: ['pdf'] },
+      });
+      expect(response.status).toBe(404);
+      expect(body.error).toBe('One or more selected materials are unavailable.');
+    } finally {
+      db.prepare('DELETE FROM projects WHERE id=?').run(projectId);
+    }
+  });
+
+  it('deletes an owned upload from private Supabase storage before removing its local record', async () => {
+    const projectId = createDraftProject('Student upload', 'student-id', 'student');
+    const materialId = randomUUID();
+    const storagePath = `studystein-uploads/student-id/${materialId}-notes.pdf`;
+    db.prepare('INSERT INTO materials (id,project_id,original_name,stored_name,mime_type,byte_size,extracted_text,extraction_method,page_count,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run(materialId, projectId, 'notes.pdf', 'notes.pdf', 'application/pdf', 100, 'Notes.', 'test fixture', 1, new Date().toISOString());
+    setMaterialOwner(materialId, 'student-id', storagePath);
+    try {
+      const { response } = await send(`/api/materials/${materialId}`, { method: 'DELETE', token: 'student-token' });
+      expect(response.status).toBe(200);
+      expect(mocks.deleteSupabaseUpload).toHaveBeenCalledWith(storagePath);
+      expect(db.prepare('SELECT id FROM materials WHERE id=?').get(materialId)).toBeUndefined();
+    } finally {
+      db.prepare('DELETE FROM projects WHERE id=?').run(projectId);
+    }
+  });
+
+  it('does not expose an export record without the requesting user as its owner', async () => {
+    const projectId = createDraftProject('Legacy export');
+    const exportId = randomUUID();
+    db.prepare('INSERT INTO exports (id,project_id,format,file_name,file_path,status,created_at) VALUES (?,?,?,?,?,?,?)')
+      .run(exportId, projectId, 'pdf', 'lesson.pdf', '/tmp/lesson.pdf', 'complete', new Date().toISOString());
+    try {
+      const { response, body } = await send(`/api/exports/${exportId}/download`, { token: 'teacher-token' });
+      expect(response.status).toBe(403);
+      expect(body.error).toBe('You do not have permission to download this export.');
+    } finally {
+      db.prepare('DELETE FROM projects WHERE id=?').run(projectId);
+    }
+  });
+
+  it('rejects audio uploads whose bytes do not match their declared media type', async () => {
+    const form = new FormData();
+    form.append('audio', new Blob(['not audio data'], { type: 'audio/webm' }), 'voice.webm');
+    const response = await fetch(`${baseUrl}/api/voice/transcribe`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer student-token' },
+      body: form,
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: 'The uploaded audio content does not match its media type.' });
+  });
+
+  it('requires an authenticated user to read progress and a teacher role for teacher operations', async () => {
+    const unauthenticated = await send('/api/student/progress');
+    expect(unauthenticated.response.status).toBe(401);
+
+    const studentQuiz = await send('/api/teacher/quiz', {
+      method: 'POST',
+      token: 'student-token',
+      body: { topic: 'Forces' },
+    });
+    expect(studentQuiz.response.status).toBe(403);
+
+    const studentLesson = await send('/api/generate', {
+      method: 'POST',
+      token: 'student-token',
+      body: { prompt: 'Create a lesson.', topic: 'Forces', outputs: ['pdf'] },
+    });
+    expect(studentLesson.response.status).toBe(403);
+
+    const studentEmail = await send('/api/share/email', {
+      method: 'POST',
+      token: 'student-token',
+      body: { to: 'recipient@example.test', subject: 'Lesson', contentText: 'Study notes for today.' },
+    });
+    expect(studentEmail.response.status).toBe(403);
   });
 
   it('compares teacher codes safely and rejects empty codes', () => {

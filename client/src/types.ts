@@ -134,10 +134,87 @@ export interface AnimationPlan {
     subtitle: string;
     visualCaption: string;
     elements: string[];
+    visuals: AnimationVisual[];
     mathExpression?: string;
     timelineYear?: string;
   }[];
 }
+
+export interface AnimationVisual {
+  id: string;
+  label: string;
+  kind: 'circle' | 'rectangle' | 'gear' | 'arrow' | 'wave';
+  x: number;
+  y: number;
+  size: number;
+  color: 'blue' | 'indigo' | 'gold' | 'red' | 'green' | 'white';
+  motion: 'rotate' | 'translate' | 'pulse' | 'oscillate' | 'static';
+  direction: -1 | 1;
+  distance: number;
+}
+
+export interface Scene3DObject {
+  id: string;
+  primitive: 'sphere' | 'box' | 'cylinder' | 'cone' | 'torus' | 'plane';
+  label: string;
+  explanation: string;
+  position: { x: number; y: number; z: number };
+  scale: { x: number; y: number; z: number };
+  color: 'blue' | 'indigo' | 'gold' | 'red' | 'green' | 'purple' | 'gray' | 'white' | 'orange';
+  canHide: boolean;
+}
+
+export type Scene3DSpec =
+  | {
+      status: 'supported';
+      topic: string;
+      subject: string;
+      grade: string;
+      title: string;
+      sceneType: 'schematic' | 'geometry';
+      explanation: string;
+      limitationsNote: string;
+      sourceQuotes: string[];
+      camera: { position: { x: number; y: number; z: number }; target: { x: number; y: number; z: number } };
+      objects: Scene3DObject[];
+      relationships: Array<{ from: string; to: string; label: string }>;
+    }
+  | {
+      status: 'unsupported';
+      topic: string;
+      subject: string;
+      grade: string;
+      title: string;
+      explanation: string;
+      limitationsNote: string;
+      suggestedAlternative: string;
+    };
+
+export type SimulationSpec =
+  | {
+      status: 'supported';
+      topic: string;
+      subject: string;
+      grade: string;
+      title: string;
+      explanation: string;
+      limitationsNote: string;
+      model:
+        | { id: 'pendulum'; parameters: { lengthM: number; gravity: number; initialAngleDeg: number } }
+        | { id: 'projectile'; parameters: { speedMps: number; launchAngleDeg: number; gravity: number; airDrag: boolean } }
+        | { id: 'wave'; parameters: { frequency1Hz: number; frequency2Hz: number; amplitude: number } }
+        | { id: 'orbit'; parameters: { initialTangentialSpeed: number } };
+    }
+  | {
+      status: 'unsupported';
+      topic: string;
+      subject: string;
+      grade: string;
+      title: string;
+      explanation: string;
+      limitationsNote: string;
+      suggestedAlternative: string;
+    };
 
 export interface YoutubeVideo {
   id: string;

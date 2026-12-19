@@ -114,67 +114,85 @@ export function AnimationStudio({
         ctx.stroke();
       }
 
-      const elements = currentScene?.elements || [];
-      if (elements.length) {
-        const columns = Math.min(4, elements.length);
-        const gap = 14;
-        const cardWidth = (w - 64 - gap * (columns - 1)) / columns;
-        const cardHeight = 76;
-        const positions = elements.map((_, index) => ({
-          x: 32 + (index % columns) * (cardWidth + gap),
-          y: 82 + Math.floor(index / columns) * 118,
-        }));
-        const activeIndex = Math.floor(t * 0.7) % elements.length;
+      const visuals = currentScene?.visuals || [];
+      if (visuals.length) {
+        const colors: Record<string, string> = {
+          blue: '#60a5fa', indigo: '#a5b4fc', gold: '#fbbf24',
+          red: '#f87171', green: '#4ade80', white: '#f8fafc',
+        };
+        visuals.forEach(visual => {
+          const unit = Math.min(w, h);
+          const size = (visual.size / 100) * unit;
+          const motionPhase = (t / 3) * Math.PI * 2 * visual.direction;
+          const offset = visual.motion === 'translate' ? Math.sin(motionPhase) * (visual.distance / 100) * w : 0;
+          const verticalOffset = visual.motion === 'oscillate' ? Math.sin(motionPhase) * (visual.distance / 100) * h : 0;
+          const pulse = visual.motion === 'pulse' ? 1 + 0.12 * Math.sin(motionPhase) : 1;
+          const rotation = visual.motion === 'rotate' ? motionPhase : 0;
+          const x = (visual.x / 100) * w + offset;
+          const y = (visual.y / 100) * (h - 82) + verticalOffset;
+          const color = colors[visual.color];
 
-        positions.forEach((position, index) => {
-          const next = positions[index + 1];
-          if (next && Math.floor(index / columns) === Math.floor((index + 1) / columns)) {
-            const startX = position.x + cardWidth;
-            const endX = next.x;
-            const midY = position.y + cardHeight / 2;
-            ctx.strokeStyle = '#93c5fd';
-            ctx.lineWidth = 2;
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(rotation);
+          ctx.scale(pulse, pulse);
+          ctx.fillStyle = `${color}33`;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 3;
+          ctx.lineJoin = 'round';
+
+          if (visual.kind === 'circle') {
             ctx.beginPath();
-            ctx.moveTo(startX, midY);
-            ctx.lineTo(endX, midY);
-            ctx.stroke();
-            ctx.fillStyle = '#93c5fd';
-            ctx.beginPath();
-            ctx.moveTo(endX, midY);
-            ctx.lineTo(endX - 7, midY - 5);
-            ctx.lineTo(endX - 7, midY + 5);
+            ctx.arc(0, 0, size, 0, Math.PI * 2);
             ctx.fill();
-          }
-
-          ctx.fillStyle = index === activeIndex ? 'rgba(251, 191, 36, 0.2)' : 'rgba(96, 165, 250, 0.14)';
-          ctx.strokeStyle = index === activeIndex ? '#fbbf24' : 'rgba(165, 180, 252, 0.55)';
-          ctx.lineWidth = index === activeIndex ? 2 : 1;
-          ctx.beginPath();
-          ctx.roundRect(position.x, position.y, cardWidth, cardHeight, 10);
-          ctx.fill();
-          ctx.stroke();
-
-          ctx.fillStyle = '#93c5fd';
-          ctx.font = '600 10px sans-serif';
-          ctx.textAlign = 'left';
-          ctx.fillText(`STEP ${index + 1}`, position.x + 10, position.y + 18);
-          ctx.fillStyle = '#f8fafc';
-          ctx.font = '12px sans-serif';
-          const words = elements[index].split(/\s+/);
-          let line = '';
-          let lineNumber = 0;
-          for (const word of words) {
-            const candidate = line ? `${line} ${word}` : word;
-            if (ctx.measureText(candidate).width > cardWidth - 20 && line) {
-              ctx.fillText(line, position.x + 10, position.y + 40 + lineNumber * 16);
-              line = word;
-              lineNumber += 1;
-              if (lineNumber === 2) break;
-            } else {
-              line = candidate;
+            ctx.stroke();
+          } else if (visual.kind === 'rectangle') {
+            ctx.beginPath();
+            ctx.roundRect(-size, -size * 0.65, size * 2, size * 1.3, 5);
+            ctx.fill();
+            ctx.stroke();
+          } else if (visual.kind === 'gear') {
+            const teeth = 12;
+            ctx.beginPath();
+            for (let point = 0; point < teeth * 4; point += 1) {
+              const radius = point % 4 < 2 ? size : size * 0.78;
+              const angle = (point / (teeth * 4)) * Math.PI * 2;
+              const px = Math.cos(angle) * radius;
+              const py = Math.sin(angle) * radius;
+              if (point === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
             }
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(0, 0, size * 0.25, 0, Math.PI * 2);
+            ctx.stroke();
+          } else if (visual.kind === 'arrow') {
+            ctx.beginPath();
+            ctx.moveTo(-size, 0);
+            ctx.lineTo(size, 0);
+            ctx.moveTo(size, 0);
+            ctx.lineTo(size * 0.35, -size * 0.45);
+            ctx.moveTo(size, 0);
+            ctx.lineTo(size * 0.35, size * 0.45);
+            ctx.stroke();
+          } else {
+            ctx.beginPath();
+            for (let point = 0; point <= 40; point += 1) {
+              const px = -size + (point / 40) * size * 2;
+              const py = Math.sin((point / 40) * Math.PI * 4 - t * 2) * size * 0.55;
+              if (point === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.stroke();
           }
-          if (lineNumber < 2 && line) ctx.fillText(line, position.x + 10, position.y + 40 + lineNumber * 16);
+
+          ctx.fillStyle = '#f8fafc';
+          ctx.font = '600 12px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(visual.label.slice(0, 30), 0, size + 19);
+          ctx.restore();
         });
       } else {
         ctx.fillStyle = '#dbeafe';
@@ -235,6 +253,7 @@ export function AnimationStudio({
     setBusy(true);
     setError('');
     setNotice('');
+    setPlan(null);
     try {
       const res = await api<{ plan: AnimationPlan; provider: string }>('/api/animation/plan', {
         method: 'POST',
@@ -255,36 +274,50 @@ export function AnimationStudio({
 
   const recordWebM = async () => {
     const canvas = canvasRef.current;
-    if (!canvas || typeof MediaRecorder === 'undefined' || !canvas.captureStream) {
+    if (!canvas || !plan || typeof MediaRecorder === 'undefined' || !canvas.captureStream) {
       setError('Browser MediaRecorder canvas capture is unavailable in this environment.');
       return;
     }
     setRecordingBusy(true);
     setError('');
     setPlaying(true);
+    let activeStream: MediaStream | null = null;
+    let stopTimer = 0;
     try {
       const stream = canvas.captureStream(24);
-      const recorder = new MediaRecorder(stream, { mimeType: MediaRecorder.isTypeSupported('video/webm') ? 'video/webm' : undefined });
+      activeStream = stream;
+      const mimeType = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(type => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       const chunks: BlobPart[] = [];
       recorder.ondataavailable = ev => {
         if (ev.data.size > 0) chunks.push(ev.data);
       };
-      const done = new Promise<Blob>(resolve => {
-        recorder.onstop = () => resolve(new Blob(chunks, { type: 'video/webm' }));
+      const done = new Promise<Blob>((resolve, reject) => {
+        recorder.onerror = () => reject(new Error('The browser could not encode this WebM recording.'));
+        recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || 'video/webm' }));
       });
+      timeRef.current = 0;
+      setSceneIdx(0);
       recorder.start();
-      window.setTimeout(() => recorder.stop(), 4000);
+      const durationMs = plan.scenes.reduce((total, scene) => total + scene.durationSec * 1000, 0);
+      stopTimer = window.setTimeout(() => {
+        if (recorder.state === 'recording') recorder.stop();
+      }, durationMs);
       const blob = await done;
+      setPlaying(false);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `studystein-animation-${subject.toLowerCase()}.webm`;
       a.click();
-      URL.revokeObjectURL(url);
-      setNotice('Exported 4-second WebM canvas animation clip.');
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice(`Exported full ${plan.scenes.length}-scene animation as silent WebM. Browser speech narration is available during preview but is not embedded in this video.`);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Canvas video export failed.');
+      setPlaying(false);
     } finally {
+      window.clearTimeout(stopTimer);
+      activeStream?.getTracks().forEach(track => track.stop());
       setRecordingBusy(false);
     }
   };
@@ -298,8 +331,8 @@ export function AnimationStudio({
             <h2>Educational Animation & Explainer Studio</h2>
             <p>
               {workspaceRole === 'student'
-                ? 'Generate visual step-by-step concept animations across Science, Math, History, and Engineering.'
-                : 'Plan and record narrated instructional animations aligned to classroom topics.'}
+                ? 'Generate multi-scene concept animations across Science, Math, History, and Engineering.'
+                : 'Create a multi-scene instructional animation with captions and optional browser narration.'}
             </p>
           </div>
         </div>
@@ -337,7 +370,14 @@ export function AnimationStudio({
         {notice && <p className="inline-notice">{notice}</p>}
 
         <div className="animation-stage-wrap">
-          <canvas ref={canvasRef} width={760} height={380} className="animation-canvas" />
+          <canvas
+            ref={canvasRef}
+            width={760}
+            height={380}
+            className="animation-canvas"
+            role="img"
+            aria-label={currentScene ? `Educational animation scene: ${currentScene.title}. ${currentScene.subtitle}` : 'Generated educational animation preview'}
+          />
           <div className="animation-controls">
             <div className="studio-btn-group">
               <button type="button" className="secondary-btn" onClick={() => setPlaying(p => !p)} disabled={!plan}>
@@ -383,7 +423,7 @@ export function AnimationStudio({
               </button>
             </div>
             <button type="button" className="secondary-btn" onClick={() => void recordWebM()} disabled={recordingBusy || !plan}>
-              {recordingBusy ? <><LoaderCircle size={14} className="spin" /> Recording 4s…</> : <><ArrowDownToLine size={14} /> Export WebM Clip</>}
+              {recordingBusy ? <><LoaderCircle size={14} className="spin" /> Recording film…</> : <><ArrowDownToLine size={14} /> Export full WebM</>}
             </button>
           </div>
         </div>
@@ -397,6 +437,7 @@ export function AnimationStudio({
             <p className="muted-copy">{plan.summary}</p>
             <p className="honesty-note">Honest Scope Note: {plan.limitationsNote}</p>
             <p className="honesty-note">AI-generated, check against your textbook.</p>
+            <p className="muted-copy">Export is a browser-rendered silent WebM with scene captions. Browser speech synthesis can narrate the preview, but audio is not recorded or exported; MP4 is not offered.</p>
             {currentScene && (
               <div className="scene-script-box">
                 <span className="field-label">SCENE {sceneIdx + 1} NARRATION</span>

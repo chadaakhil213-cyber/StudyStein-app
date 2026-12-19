@@ -9,19 +9,20 @@
 - **Teacher Quiz & Assessment Creator**: Configure difficulty (`Easy`, `Moderate`, `Difficult`, `Mixed`), question count (default `10`, editable `1–30`), and question types (`MCQ`, `Assertion-Reason`, `Conceptual`, `Application`, `Short Answer`) with full answer keys, marking points, PDF/DOCX export, and optional Resend email sharing.
 - **AI Voice Studio**: Adapts dynamically to connected capabilities — ElevenLabs (accent/voice selection, stability, expressiveness, speed, MP3 download) when configured, or browser Web Speech API controls + `[pause Xs]` parsing when offline.
 - **Diagrams & Visuals**: Generates cleanly labelled educational SVG diagrams (SVG + PNG downloads).
-- **Explainer Animations, 3D Anatomy (Three.js), & Physics Sim Lab**: Classroom-ready visual studios.
+- **Visual Learning Studios**: AI 3D Explorer and Simulation Lab use validated data-only specifications; the former renders allow-listed schematic primitives, while the latter selects among four deterministic models. Existing interactive Anatomy models and physics presets remain available.
 
 ### Student Workspace
 - **Study Modes & Section Scope**: Supports **First-time learning** vs **Exam revision**, and **Entire lesson** vs **Specific section(s)** extracted automatically from uploaded textbook headings.
 - **Smart & Sequential Series Notes**: Structured summaries, definitions, worked examples, comparison tables, sequential series notes with continuity bridges, and PDF/DOCX export.
 - **Interactive Mind Map Studio**: Zoomable, pannable, collapsible SVG hierarchy tree with node inspector and SVG/PNG/HTML export.
-- **Educational Animations Studio**: AI-generated scene plans rendered with a generic sequence canvas, live subtitles, optional narration, and WebM recording export. Generation requires a configured AI provider; there is no demo-content fallback.
-- **3D Anatomy & Physics Studios**: Interactive prototype studios. Anatomy models and physics scenarios currently use fixed specifications/presets, not topic-generated AI specifications. The planned cross-subject 3D Explorer and Simulation Lab architecture is documented in [STUDYSTEIN_VISUAL_LEARNING_ARCHITECTURE.md](STUDYSTEIN_VISUAL_LEARNING_ARCHITECTURE.md); it is not implemented yet.
+- **Educational Animation Studio**: AI-generated scene plans draw moving allow-listed Canvas primitives, scene captions, subtitles, and optional browser speech. Full scene sequences can export as silent WebM; speech audio is not embedded.
+- **AI 3D Explorer**: Generates validated schematic scene data for supported topics, with selectable/layer-toggleable objects, camera controls, component explanations, and unsupported-topic fallback. The earlier heart, brain, cell, and lung models remain available under Anatomy Models. Schematics are not verified scientific assets or to scale.
+- **AI Simulation Lab**: AI selects and configures only the validated pendulum, projectile, wave, or orbit engines. Deterministic calculations, adjustable controls, telemetry, and graphs remain in the existing solvers; unsupported topics receive an explanation instead.
 - **Video & Research Discovery**: Official YouTube Data API v3 search and OpenAlex scholarly papers search.
 - **AI Call & Doubt Session**: Voice push-to-talk (Deepgram / Groq Whisper STT -> Tutor -> ElevenLabs/Browser TTS) with full text fallback.
 - **Blurting Active Recall**: Evaluates student memory dumps for conceptual coverage, missing ideas, misconceptions, and revision targets.
 - **Adaptive Student Knowledge Quiz & Progress Record**: Server-derived difficulty, server-authoritative grading, and recorded quiz/blurting evidence. Opening a page is not treated as mastery.
-- **Problem Visualization Panel**: AI-validated givens, unknowns, relationships, a generic node diagram, ambiguity questions, and progressive hints without revealing a final answer by default.
+- **Problem Visualization Panel**: AI-validated givens, unknowns, relationships, a generic node diagram, ambiguity questions, progressive hints, and optional PNG/JPEG OCR with editable text confirmation before generation.
 
 ### Admin Workspace
 - Intentionally renders **"Not Configured Yet"** with no placeholder metrics or fake controls.
@@ -47,7 +48,10 @@ Open `http://127.0.0.1:3000`. The unified server builds and serves both the Reac
 
 ## Additional Guides
 
-- `VERCEL_DEPLOYMENT.md` — Vercel serverless architecture, environment variables, and MP4 worker note.
+- `ENVIRONMENT_SETUP.md` — Environment variables, required/optional services, and configuration locations.
+- `DEPLOYMENT_GUIDE.md` — Local/Vercel setup, Supabase prerequisites, and export limits.
+- `STUDYSTEIN_VISUAL_ENGINE_REPORT.md` — Implemented visual engine scope, tested results, and remaining limitations.
+- `VERCEL_DEPLOYMENT.md` — Vercel serverless architecture and MP4 limitations.
 - `ARCHITECTURE.md` — Current runtime, API, persistence, and visual studio boundaries.
 - `STUDYSTEIN_VISUAL_LEARNING_ARCHITECTURE.md` — Proposed future architecture for broader AI-generated 3D and simulation experiences.
 - `API_INTEGRATIONS.md` — Details for all 13 provider integrations and fallback behavior.

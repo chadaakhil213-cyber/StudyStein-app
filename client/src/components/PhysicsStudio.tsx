@@ -1,11 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw } from 'lucide-react';
+import { api } from '../api';
+import type { SimulationSpec } from '../types';
+import { centralGravityAcceleration, pendulumAngularAcceleration, projectileAcceleration } from '../../../server/simulationMath.js';
 
 type SimId = 'pendulum' | 'projectile' | 'wave' | 'orbit';
 
-export function PhysicsStudio() {
+interface PhysicsStudioProps {
+  topic?: string;
+  subject?: string;
+  grade?: string;
+  sourceText?: string;
+}
+
+export function PhysicsStudio({ topic: initialTopic = '', subject = 'Physics', grade = '9', sourceText = '' }: PhysicsStudioProps) {
   const [simId, setSimId] = useState<SimId>('pendulum');
   const [running, setRunning] = useState(true);
+  const [topic, setTopic] = useState(initialTopic);
+  const [aiSpec, setAiSpec] = useState<SimulationSpec | null>(null);
+  const [aiProvider, setAiProvider] = useState('');
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState('');
 
   // Adjustable parameters
   const [lengthM, setLengthM] = useState(1.6);
@@ -23,6 +38,55 @@ export function PhysicsStudio() {
   const [orbitVel, setOrbitVel] = useState(1.05);
 
   const [telemetry, setTelemetry] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (initialTopic.trim()) setTopic(initialTopic);
+  }, [initialTopic]);
+
+  const generateSimulation = async () => {
+    if (topic.trim().length < 2) {
+      setAiError('Enter a topic to select an appropriate simulation.');
+      return;
+    }
+    setAiBusy(true);
+    setAiError('');
+    setAiSpec(null);
+    setAiProvider('');
+    try {
+      const result = await api<{ spec: SimulationSpec; provider: string }>('/api/simulations/spec', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ topic: topic.trim(), subject, grade, sourceText: sourceText.slice(0, 16000) }),
+      });
+      setAiSpec(result.spec);
+      setAiProvider(result.provider);
+      if (result.spec.status === 'supported') {
+        const { model } = result.spec;
+        setSimId(model.id);
+        if (model.id === 'pendulum') {
+          setLengthM(model.parameters.lengthM);
+          setGravity(model.parameters.gravity);
+          setInitAngleDeg(model.parameters.initialAngleDeg);
+        } else if (model.id === 'projectile') {
+          setSpeedV0(model.parameters.speedMps);
+          setLaunchAngleDeg(model.parameters.launchAngleDeg);
+          setGravity(model.parameters.gravity);
+          setAirDrag(model.parameters.airDrag);
+        } else if (model.id === 'wave') {
+          setFreq1(model.parameters.frequency1Hz);
+          setFreq2(model.parameters.frequency2Hz);
+          setAmp(model.parameters.amplitude);
+        } else {
+          setOrbitVel(model.parameters.initialTangentialSpeed);
+        }
+        setRunning(true);
+      }
+    } catch (reason) {
+      setAiError(reason instanceof Error ? reason.message : 'The simulation could not be generated.');
+    } finally {
+      setAiBusy(false);
+    }
+  };
 
   const simCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const graphCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -83,7 +147,7 @@ export function PhysicsStudio() {
       if (running) {
         if (simId === 'pendulum') {
           // RK4 step for nonlinear pendulum: d²θ/dt² = -(g/L) sin(θ)
-          const f = (th: number) => -(gravity / lengthM) * Math.sin(th);
+          const f = (th: number) => pendulumAngularAcceleration(th, gravity, lengthM);
           const k1t = st.omega;
           const k1w = f(st.theta);
           const k2t = st.omega + 0.5 * dt * k1w;
@@ -107,10 +171,9 @@ export function PhysicsStudio() {
           });
         } else if (simId === 'projectile') {
           if (!st.flightDone) {
-            const drag = airDrag ? 0.018 : 0;
-            const speed = Math.hypot(st.vx, st.vy);
-            const ax = -drag * speed * st.vx;
-            const ay = -gravity - drag * speed * st.vy;
+            const acceleration = projectileAcceleration(st.vx, st.vy, gravity, airDrag ? 0.018 : 0);
+            const ax = acceleration.x;
+            const ay = acceleration.y;
             st.vx += ax * dt;
             st.vy += ay * dt;
             st.px += st.vx * dt;
@@ -146,13 +209,15 @@ export function PhysicsStudio() {
           // Velocity Verlet for central 1/r^2 gravity (GM = 2.0)
           const GM = 2.0;
           const r = Math.max(0.35, Math.hypot(st.ox, st.oy));
-          const ax = (-GM * st.ox) / (r * r * r);
-          const ay = (-GM * st.oy) / (r * r * r);
+          const initialAcceleration = centralGravityAcceleration(st.ox, st.oy, GM, 0.35);
+          const ax = initialAcceleration.x;
+          const ay = initialAcceleration.y;
           const nx = st.ox + st.ovx * dt + 0.5 * ax * dt * dt;
           const ny = st.oy + st.ovy * dt + 0.5 * ay * dt * dt;
           const nr = Math.max(0.35, Math.hypot(nx, ny));
-          const nax = (-GM * nx) / (nr * nr * nr);
-          const nay = (-GM * ny) / (nr * nr * nr);
+          const nextAcceleration = centralGravityAcceleration(nx, ny, GM, 0.35);
+          const nax = nextAcceleration.x;
+          const nay = nextAcceleration.y;
           st.ovx += 0.5 * (ax + nax) * dt;
           st.ovy += 0.5 * (ay + nay) * dt;
           st.ox = nx;
@@ -354,10 +419,47 @@ export function PhysicsStudio() {
 
   return (
     <div style={{ display: 'grid', gap: '14px' }}>
+      <section className="panel studio-card">
+        <div className="panel-heading compact-inline">
+          <div className="step-number">∑</div>
+          <div>
+            <h2>AI Simulation Lab</h2>
+            <p>AI selects only a validated deterministic model; the existing solver performs every calculation.</p>
+          </div>
+        </div>
+        <div className="studio-form-row">
+          <div className="studio-grow">
+            <label className="field-label" htmlFor="simulation-topic">TOPIC</label>
+            <input id="simulation-topic" className="studio-input" value={topic} onChange={event => setTopic(event.target.value)} maxLength={180} placeholder="e.g. how pendulum length changes its period" />
+          </div>
+          <button type="button" className="primary-btn" onClick={() => void generateSimulation()} disabled={aiBusy || topic.trim().length < 2}>
+            {aiBusy ? 'Selecting a model…' : 'Find a simulation'}
+          </button>
+        </div>
+        {aiBusy && <p className="muted-copy" role="status">Checking the concept against the supported, validated solvers…</p>}
+        {aiError && <p className="inline-error" role="alert">{aiError}<button type="button" className="secondary-btn" onClick={() => void generateSimulation()} disabled={aiBusy}>Retry</button></p>}
+        {aiSpec?.status === 'unsupported' && (
+          <div role="status">
+            <h3>{aiSpec.title}: explanation instead of a misleading simulation</h3>
+            <p>{aiSpec.explanation}</p>
+            <p>{aiSpec.suggestedAlternative}</p>
+            <p className="honesty-note">{aiSpec.limitationsNote}</p>
+            <p className="muted-copy">The four existing physics models remain available below, but none was selected as a simulation for this topic.</p>
+          </div>
+        )}
+        {aiSpec?.status === 'supported' && (
+          <div role="status">
+            <h3>{aiSpec.title}</h3>
+            <p>{aiSpec.explanation}</p>
+            <p className="honesty-note">{aiSpec.limitationsNote} AI-selected model; calculations remain deterministic. AI-generated, check against your textbook.</p>
+            <small className="muted-copy">Selected via {aiProvider}. You can change parameters or choose another supported model below.</small>
+          </div>
+        )}
+      </section>
       <div className="panel" style={{ padding: '16px 18px', display: 'flex', flexWrap: 'wrap', gap: '10px', justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
-          <span className="field-label">INTERACTIVE PHYSICS SIMULATION STUDIO</span>
-          <h2 style={{ margin: '4px 0 0', fontSize: '18px', color: '#172554' }}>{descriptions[simId].title}</h2>
+          <span className="field-label">DETERMINISTIC SIMULATION ENGINE</span>
+          <h2 style={{ margin: '4px 0 0', fontSize: '18px', color: '#172554' }}>{aiSpec?.status === 'supported' && aiSpec.model.id === simId ? aiSpec.title : descriptions[simId].title}</h2>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
           {([

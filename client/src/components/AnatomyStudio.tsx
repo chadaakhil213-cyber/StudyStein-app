@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { Camera, ChevronDown, ChevronUp, Layers, Pause, Play, RotateCcw } from 'lucide-react';
+import { Explorer3DStudio } from './Explorer3DStudio';
 
 export type AnatomyModelId = 'heart' | 'brain' | 'cell' | 'lungs';
 
@@ -483,7 +484,7 @@ const MODEL_SPECS: Record<AnatomyModelId, ModelSpec> = {
   },
 };
 
-export function AnatomyStudio({ initialModel = 'heart' }: { initialModel?: AnatomyModelId }) {
+function AnatomyModelStudio({ initialModel = 'heart' }: { initialModel?: AnatomyModelId }) {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const [modelId, setModelId] = useState<AnatomyModelId>(initialModel);
   const [selectedId, setSelectedId] = useState<string>(MODEL_SPECS[initialModel].structures[0].id);
@@ -952,6 +953,40 @@ export function AnatomyStudio({ initialModel = 'heart' }: { initialModel?: Anato
           <p style={{ margin: '10px 0 0', fontSize: '10px', color: '#64748b' }}>Drag to rotate · Scroll to zoom · Right-drag to pan · Click any anatomical part for details.</p>
         </div>
       </div>
+    </div>
+  );
+}
+
+interface AnatomyStudioProps {
+  initialModel?: AnatomyModelId;
+  topic?: string;
+  subject?: string;
+  grade?: string;
+  sourceText?: string;
+}
+
+export function AnatomyStudio({
+  initialModel = 'heart',
+  topic = '',
+  subject = 'Science',
+  grade = '9',
+  sourceText = '',
+}: AnatomyStudioProps) {
+  const [mode, setMode] = useState<'explorer' | 'anatomy'>('explorer');
+
+  return (
+    <div className="studio-stack">
+      <div className="studio-tab-bar" role="tablist" aria-label="3D learning modes">
+        <button type="button" role="tab" aria-selected={mode === 'explorer'} className={`studio-tab-btn ${mode === 'explorer' ? 'active' : ''}`} onClick={() => setMode('explorer')}>
+          AI 3D Explorer
+        </button>
+        <button type="button" role="tab" aria-selected={mode === 'anatomy'} className={`studio-tab-btn ${mode === 'anatomy' ? 'active' : ''}`} onClick={() => setMode('anatomy')}>
+          Anatomy Models
+        </button>
+      </div>
+      {mode === 'explorer'
+        ? <Explorer3DStudio topic={topic} subject={subject} grade={grade} sourceText={sourceText} />
+        : <AnatomyModelStudio initialModel={initialModel} />}
     </div>
   );
 }

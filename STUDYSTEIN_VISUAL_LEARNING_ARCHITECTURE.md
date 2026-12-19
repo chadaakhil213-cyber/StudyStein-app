@@ -1,6 +1,6 @@
 # StudyStein Visual Learning Architecture
 
-**Status: proposed direction only.** This document records the future architecture for expanding the existing Anatomy and Physics studios. It does not claim that either studio is AI-generated or supports subjects beyond its current implementation.
+**Status: first implementation slice delivered; broader ecosystem remains incomplete.** The current code supports AI-generated, schema-validated schematic 3D scenes and AI selection of four deterministic simulation models. It does not provide verified scientific asset coverage, arbitrary subject solvers, or live-provider verification.
 
 ## Product direction
 
@@ -12,11 +12,11 @@
 
 | Area | Current behavior | Future change boundary |
 |---|---|---|
-| Anatomy | `AnatomyStudio.tsx` contains a fixed `MODEL_SPECS` registry for heart, brain, cell, and lungs. Each fixed structure uses hand-authored Three.js mesh builders, labels, and explanatory text. | Replace fixed topic selection with a validated, evidence-aware model request and a data-only renderer registry. Keep the existing models available as legacy experiences during migration. |
-| Physics | `PhysicsStudio.tsx` contains four fixed modes: pendulum, projectile, wave superposition, and orbit. Controls, RK4/Velocity Verlet updates, telemetry, and canvas graphs are implemented in the component. | Separate supported equations/calculations from React and canvas rendering; let AI select and parameterize only a validated supported model. Preserve the four current modes. |
-| Workspace integration | `StudentWorkspace.tsx` and `TeacherWorkspace.tsx` render Anatomy and Physics studios as feature tabs. | Pass the learner’s topic, grade, subject, and study/source context into the studios without mixing users or topics. Keep both workspaces on the same validated contracts while respecting their role gates. |
-| AI and API | `server/ai.ts`, `server/types.ts`, and `server/app.ts` support other structured AI tasks, including diagrams and problem visualization. There is no Anatomy-spec or Physics-spec generation endpoint today. | Add separate schemas, generation functions, and authenticated/rate-limited routes for model specifications; do not make a generic prompt response directly executable. |
-| Rendering | Anatomy uses Three.js; Physics draws to Canvas 2D. | Keep renderers deterministic and allow-listed. Do not run model-written code, injected scripts, arbitrary HTML, or arbitrary SVG. |
+| Anatomy / 3D Explorer | `AnatomyStudio.tsx` preserves the fixed heart, brain, cell, and lungs modes. `Explorer3DStudio.tsx` requests AI scene data; `Explorer3DScene.tsx` renders allow-listed Three.js primitives, labels, relationships, and interactions. | Add evidence-aware curated assets and richer validated renderer families only with domain-specific accuracy checks. Current generated geometry is schematic, not verified or to scale. |
+| Physics / Simulation Lab | `PhysicsStudio.tsx` retains four modes and UI; `server/simulationMath.ts` factors out deterministic, range-checked equations used by pendulum, projectile, and orbit calculations. AI may select and parameterize only a schema-validated supported model. | Add unit-aware models and stronger solver validation; the current model registry is limited to four physics scenarios and is not cross-subject coverage. |
+| Workspace integration | Both `StudentWorkspace.tsx` and `TeacherWorkspace.tsx` pass the active topic, subject, grade, and source text to the two new AI request surfaces. | Share session scope across every visual module and connect successful activities to progress evidence without counting page opens as mastery. |
+| AI and API | `server/ai.ts`, `server/types.ts`, and `server/app.ts` implement strict schemas and authenticated/rate-limited `/api/visualizations/3d/spec` and `/api/simulations/spec` routes. Provider-backed requests require configured credentials and have not been live-verified. | Add explicit schema versioning, domain validators, source provenance, and integration tests against secured staging providers. |
+| Rendering | Three.js and Canvas renderers consume bounded data and fixed primitive/motion allowlists. No model-generated code or markup is executed. | Keep renderers deterministic and allow-listed. Do not run model-written code, injected scripts, arbitrary HTML, or arbitrary SVG. |
 
 ## Proposed architecture
 
@@ -61,25 +61,25 @@ Existing fixed models remain accessible as clearly identified legacy experiences
 
 ## Candidate implementation files
 
-These are likely change points for a later implementation task, not changes made here:
+The first implementation slice changed the files below. Future extension points include:
 
 - `client/src/components/AnatomyStudio.tsx` — replace fixed spec selection over time; keep Three.js lifecycle and allow-listed rendering isolated.
 - `client/src/components/PhysicsStudio.tsx` — move simulation math/state out of the component; consume validated model/parameter specs and a calculation result.
 - `client/src/components/StudentWorkspace.tsx` and `client/src/components/TeacherWorkspace.tsx` — supply topic/context, handle loading/error/unsupported states, and preserve role-specific workflows.
-- `server/types.ts` — add versioned 3D and simulation Zod schemas with strict size/range/reference rules.
-- `server/ai.ts` — add specification-generation tasks and validation/retry behavior; AI selects supported IDs but does not generate executable equations.
-- `server/app.ts` — add authenticated, rate-limited endpoints, request validation, per-user ownership, and explicit error responses.
+- `server/types.ts` — add schema versioning and stronger subject-specific accuracy validation to the existing strict schemas.
+- `server/ai.ts` — extend specification-generation tasks only alongside fixed, tested solvers and renderers.
+- `server/app.ts` — add future authenticated routes with request validation, per-user ownership, and explicit error responses.
 - New renderer/calculation modules — proposed locations include `client/src/visualizations/` and `server/simulations/` (or a shared deterministic domain package if client-side computation is required).
 - `server/ai.test.ts`, new pure simulation/schema tests, and `e2e/studio.spec.ts` — cover validation, unsupported topics, math, fallback, and both workspace journeys.
 - `server/db.ts` and Supabase migrations — only if saving generated specifications/history becomes part of the product requirement; current workspace persistence is incomplete.
 - `README.md`, `ARCHITECTURE.md`, `API_INTEGRATIONS.md`, and `TEST_REPORT.md` — update when behavior is actually implemented and verified.
 
-## Required acceptance criteria for a future implementation
+## Remaining acceptance criteria
 
 1. A request can produce only a versioned specification accepted by its Zod schema and supported-domain validators.
 2. No model-generated code, script, arbitrary markup, or untrusted SVG is executed or rendered.
-3. Existing heart/brain/cell/lungs and four physics presets remain available during migration and retain their current interactions.
-4. Simulation outputs come from deterministic, unit-aware functions with mathematical regression tests; AI text is not the source of numeric truth.
+3. Existing heart/brain/cell/lungs and four physics presets remain available; the new Explorer is an additional mode.
+4. Current simulation equations have focused regression tests; unit-aware models and broader invariants remain future work.
 5. Unknown or unsupported topics produce a clear explanation fallback, not invented geometry or a misleading preset.
 6. Loading, valid-result, validation-retry/failure, unsupported-topic, and Retry states are covered by tests.
 7. Student and teacher context is isolated, server role/ownership checks remain authoritative, and no student names or unnecessary personal data are sent to providers.

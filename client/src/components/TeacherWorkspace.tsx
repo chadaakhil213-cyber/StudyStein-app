@@ -747,8 +747,8 @@ export function TeacherWorkspace(props: Props) {
           workspaceRole="teacher"
         />
       )}
-      {subTab === 'anatomy' && <AnatomyStudio />}
-      {subTab === 'physics' && <PhysicsStudio />}
+      {subTab === 'anatomy' && <AnatomyStudio topic={topic} subject={subject} grade={grade} sourceText={combinedSourceText} />}
+      {subTab === 'physics' && <PhysicsStudio topic={topic} subject={subject} grade={grade} sourceText={combinedSourceText} />}
     </div>
   );
 }

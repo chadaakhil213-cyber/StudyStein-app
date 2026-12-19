@@ -136,7 +136,7 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
   const combinedSourceText = useMemo(() => {
     const parts = [
       pastedText.trim(),
-      ...materials.map(m => `[${m.name || m.original_name}]\n${m.text || m.extracted_text || ''}`),
+      ...materials.map((m, index) => `[Source ${index + 1}]\n${m.text || m.extracted_text || ''}`),
       notes ? `[Notes Summary]\n${notes.conciseSummary}\n${notes.detailedNotes}` : '',
     ].filter(Boolean);
     return parts.join('\n\n').slice(0, 28000);
@@ -673,8 +673,8 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
         />
       )}
 
-      {tab === 'anatomy' && <AnatomyStudio />}
-      {tab === 'physics' && <PhysicsStudio />}
+      {tab === 'anatomy' && <AnatomyStudio topic={topic} subject={subject} grade={grade} sourceText={combinedSourceText} />}
+      {tab === 'physics' && <PhysicsStudio topic={topic} subject={subject} grade={grade} sourceText={combinedSourceText} />}
       {tab === 'problem' && (
         <ProblemVisualizer
           topic={topic}

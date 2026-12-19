@@ -21,20 +21,13 @@ function parseDsn(dsn: string | undefined): ParsedDsn | null {
   }
 }
 
-function scrubMessage(text: string): string {
-  return text
-    .replace(/(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}|hf_[0-9A-Za-z_-]{20,}|nvapi-[0-9A-Za-z_-]{20,}|re_[0-9A-Za-z_-]{20,})/g, '[REDACTED]')
-    .slice(0, 1000);
-}
-
 export function sentryConfigured(): boolean {
   return Boolean(parseDsn(process.env.SENTRY_DSN));
 }
 
-export async function captureServerError(error: unknown, context?: { route?: string; provider?: string }): Promise<void> {
+export async function captureServerError(_error: unknown, context?: { route?: string; provider?: string }): Promise<void> {
   const parsed = parseDsn(process.env.SENTRY_DSN);
   if (!parsed) return;
-  const err = error instanceof Error ? error : new Error(String(error));
   const eventId = randomUUID().replace(/-/g, '');
   const now = new Date().toISOString();
   const header = JSON.stringify({
@@ -56,8 +49,8 @@ export async function captureServerError(error: unknown, context?: { route?: str
     },
     exception: {
       values: [{
-        type: err.name || 'Error',
-        value: scrubMessage(err.message),
+        type: 'ServerError',
+        value: 'A server operation failed.',
       }],
     },
   });

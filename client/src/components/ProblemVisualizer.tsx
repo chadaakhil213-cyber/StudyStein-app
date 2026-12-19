@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { CircleHelp, Lightbulb, LoaderCircle, RotateCcw, Sparkles } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { CircleHelp, ImageUp, Lightbulb, LoaderCircle, RotateCcw, Sparkles } from 'lucide-react';
 import { api } from '../api';
 
 interface ProblemVisualization {
@@ -12,7 +12,10 @@ interface ProblemVisualization {
     edges: Array<{ from: string; to: string; label: string }>;
   };
   assumptions: string[];
+  missingInformation: string[];
   clarificationQuestions: string[];
+  confidence: 'low' | 'medium' | 'high';
+  clarificationRequired: boolean;
   hints: string[];
 }
 
@@ -30,7 +33,10 @@ export function ProblemVisualizer({ topic, subject, grade, context, onNotice }: 
   const [provider, setProvider] = useState('');
   const [visibleHints, setVisibleHints] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
   const [error, setError] = useState('');
+  const [ocrNotice, setOcrNotice] = useState('');
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const generate = async () => {
     if (problemText.trim().length < 10) {
@@ -62,6 +68,35 @@ export function ProblemVisualizer({ topic, subject, grade, context, onNotice }: 
     }
   };
 
+  const extractImageText = async (file?: File) => {
+    if (!file) return;
+    setError('');
+    setOcrNotice('');
+    if (!['image/png', 'image/jpeg'].includes(file.type)) {
+      setError('Choose a PNG or JPEG image.');
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      setError('The image must be smaller than 20 MB.');
+      return;
+    }
+    setOcrBusy(true);
+    setVisualization(null);
+    setVisibleHints(0);
+    try {
+      const formData = new FormData();
+      formData.append('image', file);
+      const result = await api<{ text: string; method: string }>('/api/problem/ocr', { method: 'POST', body: formData });
+      setProblemText(result.text);
+      setOcrNotice(`Text extracted using ${result.method}. Review and correct the text below before generating a diagram.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Text could not be extracted from the image.');
+    } finally {
+      setOcrBusy(false);
+      if (imageInputRef.current) imageInputRef.current.value = '';
+    }
+  };
+
   const nodeMap = new Map(visualization?.diagram.nodes.map(node => [node.id, node]) || []);
 
   return (
@@ -81,11 +116,26 @@ export function ProblemVisualizer({ topic, subject, grade, context, onNotice }: 
         rows={5}
         maxLength={5000}
         value={problemText}
-        onChange={event => setProblemText(event.target.value)}
+        onChange={event => {
+          setProblemText(event.target.value);
+          setVisualization(null);
+          setVisibleHints(0);
+        }}
         placeholder={topic ? `Paste the full ${topic} problem here. Include all values, units, and conditions.` : 'Paste the complete problem, including all values, units, and conditions.'}
       />
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/png,image/jpeg"
+        aria-label="Upload a problem image for text extraction"
+        style={{ display: 'none' }}
+        onChange={event => void extractImageText(event.target.files?.[0])}
+      />
       <div className="studio-btn-group">
-        <button type="button" className="primary-btn" onClick={() => void generate()} disabled={busy || problemText.trim().length < 10}>
+        <button type="button" className="secondary-btn" onClick={() => imageInputRef.current?.click()} disabled={ocrBusy || busy}>
+          {ocrBusy ? <><LoaderCircle size={15} className="spin" /> Reading image…</> : <><ImageUp size={14} /> Extract from image</>}
+        </button>
+        <button type="button" className="primary-btn" onClick={() => void generate()} disabled={busy || ocrBusy || problemText.trim().length < 10}>
           {busy ? <><LoaderCircle size={15} className="spin" /> Interpreting…</> : <><Sparkles size={15} /> Visualize Problem</>}
         </button>
         {visualization && (
@@ -94,6 +144,7 @@ export function ProblemVisualizer({ topic, subject, grade, context, onNotice }: 
           </button>
         )}
       </div>
+      {ocrNotice && <p className="inline-notice" role="status">{ocrNotice}</p>}
       {error && (
         <p className="inline-error" role="alert">
           {error}
@@ -103,6 +154,16 @@ export function ProblemVisualizer({ topic, subject, grade, context, onNotice }: 
 
       {visualization && (
         <div className="notes-section">
+          <div className="def-card" role="status">
+            <b>Interpretation confidence: {visualization.confidence}</b>
+            <p>{visualization.clarificationRequired ? 'Clarification is needed before treating this interpretation as reliable.' : 'Review the extracted values and units against the original question.'}</p>
+            {visualization.missingInformation.length > 0 && (
+              <>
+                <b>Information not provided</b>
+                <ul>{visualization.missingInformation.map((item, index) => <li key={index}>{item}</li>)}</ul>
+              </>
+            )}
+          </div>
           <div className="blurt-report">
             <h3>Problem in plain language</h3>
             <p>{visualization.problemRestatement}</p>

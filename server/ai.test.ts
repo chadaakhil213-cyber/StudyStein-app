@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateLesson, providerStatus } from './ai.js';
+import { generateDiagramVisual, generateLesson, generateScene3DSpec, generateSimulationSpec, providerStatus } from './ai.js';
 
 const envNames = ['GEMINI_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'AI_PROVIDER_ORDER', 'GROQ_MODEL', 'OPENROUTER_MODEL'];
 const original = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
@@ -20,6 +20,32 @@ const validLesson = {
   scenes: Array.from({ length: 2 }, (_, index) => ({ title: `Scene ${index + 1}`, narration: 'Explain the idea.', visual: 'Show the relationship.' })),
   quiz: [{ question: 'What can a force change?', choices: ['Motion', 'Color'], answerIndex: 0, explanation: 'Forces change motion.' }],
   sources: [],
+};
+const validDiagram = {
+  title: 'Water cycle',
+  subtitle: 'A simplified process',
+  nodes: [
+    { id: 'evaporation', label: 'Evaporation', detail: 'Liquid water becomes vapour.', color: 'blue' },
+    { id: 'condensation', label: 'Condensation', detail: 'Water vapour cools into droplets.', color: 'indigo' },
+  ],
+  connections: [{ from: 'evaporation', to: 'condensation', label: 'cools' }],
+};
+const validScene = {
+  status: 'supported',
+  topic: 'Moon phases',
+  subject: 'Astronomy',
+  grade: '8',
+  title: 'Moon phases',
+  sceneType: 'schematic',
+  explanation: 'The scene shows the relative positions of the Sun and Earth.',
+  limitationsNote: 'Object sizes and distances are simplified and not to scale.',
+  sourceQuotes: [],
+  camera: { position: { x: 0, y: 4, z: 8 }, target: { x: 0, y: 0, z: 0 } },
+  objects: [
+    { id: 'sun', primitive: 'sphere', label: 'Sun', explanation: 'Light source.', position: { x: -3, y: 0, z: 0 }, scale: { x: 1, y: 1, z: 1 }, color: 'gold', canHide: true },
+    { id: 'earth', primitive: 'sphere', label: 'Earth', explanation: 'Observer location.', position: { x: 0, y: 0, z: 0 }, scale: { x: 0.6, y: 0.6, z: 0.6 }, color: 'blue', canHide: false },
+  ],
+  relationships: [{ from: 'sun', to: 'earth', label: 'illuminates' }],
 };
 
 describe('provider adapter safety',()=>{
@@ -70,5 +96,64 @@ describe('provider adapter safety',()=>{
     expect(result.provider).toBe('openrouter');
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls[2][0]).toContain('openrouter.ai');
+  });
+
+  it('validates diagram nodes and references, then retries once with schema feedback', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const invalidDiagram = {
+      ...validDiagram,
+      connections: [{ from: 'evaporation', to: 'missing-node', label: 'bad edge' }],
+    };
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(invalidDiagram) } }] })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validDiagram) } }] })));
+
+    const result = await generateDiagramVisual({ topic: 'Water cycle', diagramType: 'Process', grade: '7' });
+
+    expect(result.title).toBe('Water cycle');
+    expect(result.svg).toContain('Condensation');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const retryBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as { messages: Array<{ content: string }> };
+    expect(retryBody.messages[1].content).toContain('Connections must reference existing node IDs.');
+  });
+
+  it('rejects a 3D response that changes the requested study context and retries', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ ...validScene, topic: 'Lunar phases' }) } }] })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validScene) } }] })));
+    const result = await generateScene3DSpec({ topic: 'Moon phases', subject: 'Astronomy', grade: '8', sourceText: '' });
+    expect(result.spec.topic).toBe('Moon phases');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const retryBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as { messages: Array<{ content: string }> };
+    expect(retryBody.messages[1].content).toContain('must preserve the requested topic, subject, and grade');
+  });
+
+  it('restricts generated simulation requests to validated deterministic engines', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const spec = {
+      status: 'supported',
+      topic: 'Simple pendulum',
+      subject: 'Physics',
+      grade: '9',
+      title: 'Pendulum period',
+      explanation: 'Change length and compare the resulting pendulum motion.',
+      limitationsNote: 'The model assumes a rigid, massless rod and no friction.',
+      model: { id: 'pendulum', parameters: { lengthM: 1.5, gravity: 9.81, initialAngleDeg: 25 } },
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(spec) } }] })),
+    );
+    const result = await generateSimulationSpec({ topic: 'Simple pendulum', subject: 'Physics', grade: '9', sourceText: '' });
+    expect(result.spec.status).toBe('supported');
+    if (result.spec.status === 'supported') expect(result.spec.model.id).toBe('pendulum');
+  });
+
+  it('exposes only allow-listed provider names in configured order', () => {
+    process.env.AI_PROVIDER_ORDER = ' groq,openrouter,groq,private-test-value ';
+    expect(providerStatus().order).toEqual(['groq', 'openrouter']);
   });
 });

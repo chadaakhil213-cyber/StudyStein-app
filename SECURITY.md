@@ -8,10 +8,12 @@
 
 ## Authentication & Authorization (Supabase + RLS)
 - Schema and Row-Level Security policies live in `supabase/migrations/001_initial_schema.sql`.
-- Apply `supabase/migrations/002_student_quiz_sessions_server_only.sql` and `003_recoverable_quiz_grades.sql` to existing Supabase installations, in order. Quiz sessions contain answer keys and intentionally have no client RLS policy; only the trusted service role reads or writes them. Migration 003 adds a nullable stored grade result for safe retry recovery.
+- Apply `supabase/migrations/002_student_quiz_sessions_server_only.sql`, `003_recoverable_quiz_grades.sql`, and `004_profiles_rls_role_guard.sql` to existing Supabase installations, in order. Quiz sessions contain answer keys and intentionally have no client RLS policy; only the trusted service role reads or writes them. Migration 003 adds a nullable stored grade result for safe retry recovery. Migration 004 replaces the profile-role update policy with a fixed-search-path security-definer check to avoid self-referential RLS evaluation.
 - Optional Supabase Auth tokens are verified server-side via `resolveAuthContext(req)` using `Authorization: Bearer <token>`, stored in JS memory only (`client/src/api.ts`), never `localStorage`.
 - `profiles.role` is protected against self-escalation in RLS `WITH CHECK` policies.
-- User ownership checks (`assertProjectOwnership`, `materialRow.owner_id`, `exportRow.owner_id`) enforce per-user isolation on reads, updates, deletes, and export downloads when authentication is active.
+- User ownership checks (`assertProjectOwnership`, `materialRow.owner_id`, `exportRow.owner_id`) enforce per-user isolation on reads, updates, deletes, and export downloads when authentication is active. Material IDs submitted without a project ID are still checked against the authenticated owner.
+- AI requests use generic source labels rather than uploaded filenames; speech-to-text uploads use a generic filename. Uploaded/pasted document contents may themselves contain personal data and are sent to the configured AI provider for the requested task; no general name-detection scrubber is implemented.
+- Sentry receives route/provider metadata and a generic failure message only; raw exceptions are not transmitted. Provider response bodies are not included in Resend errors returned to callers.
 
 ## Student Quiz Anti-Bypass Rule
 - `POST /api/student/quiz` explicitly rejects requests containing `difficulty` or `intensity` fields (`HTTP 400`).
