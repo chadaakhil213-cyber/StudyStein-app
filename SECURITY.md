@@ -17,6 +17,7 @@
 - `POST /api/student/quiz` explicitly rejects requests containing `difficulty` or `intensity` fields (`HTTP 400`).
 - Difficulty (`foundational`, `balanced`, `challenging`) is derived server-side from `studyMode`, source text density, and stored user accuracy history.
 - Quiz submissions send only the quiz session ID and chosen indexes. The server grades against its stored key, rejects incomplete/extra answers, consumes a session once, and records quiz evidence. The Progress Record exposes quiz and blurting evidence; it does not infer mastery from page visits.
+- Problem-visualization output is validated as data (including diagram coordinates and node references) and rendered with fixed React/SVG elements; model output is never executed as code, HTML, or SVG.
 
 ## Upload, Export & HTTP Hardening
 - `helmet` configures strict security headers (`frameguard: false` + `frameAncestors` for AI Studio iframe compatibility, `X-Content-Type-Options: nosniff`, `objectSrc: 'none'`).

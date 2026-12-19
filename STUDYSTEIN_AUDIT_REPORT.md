@@ -544,10 +544,11 @@ The following changes were made after the initial read-only audit:
 - **Repaired:** Student quiz grading now uses server-held answer keys, rejects missing/extra answers, and consumes each session once. The student quiz payload no longer exposes answer indexes or explanations.
 - **Repaired:** Student Smart Notes rejects material IDs not owned by the active user.
 - **Implemented:** `/api/student/progress` and a Progress Record view show quiz and blurting evidence. This is evidence history, not a mastery claim.
+- **Implemented:** A Problem Visualization workflow parses givens, unknowns, relationships, ambiguity questions, a generic data diagram, and progressive hints; it does not provide a final answer by default.
 - **Repaired:** AI structured outputs receive one schema-validation retry. OpenRouter configurations using a model without the `:free` suffix are rejected before making a provider request.
 - **Repaired:** Animation demo plans and domain-specific schematic presets were removed; the canvas renders validated AI scene labels with generic sequence elements. No canned animation is shown when generation is unavailable.
 - **Repaired:** Physics projectile motion now stops after landing, parameter changes reset the relevant simulation, wave graphs populate, and wave display frequency matches the measured frequency with an explicit speed assumption.
 - **Security follow-up:** Quiz-session rows have no client RLS policy because they contain answer keys. Existing installations must apply `supabase/migrations/002_student_quiz_sessions_server_only.sql`.
 - **Verification:** `npm run typecheck`, `npm test` (36 tests), `npm run build`, and `npm run test:e2e` (8 desktop/mobile checks) passed. The build still reports a main JavaScript chunk over 500 kB.
 
-These changes do **not** make the Student Workspace fully complete. Anatomy still uses fixed models, Physics still uses fixed scenarios rather than AI-generated specs, the Problem Visualization Panel is absent, most business data remains in-memory, and live Supabase/provider behavior was not verified with credentials. The app should still be treated as not production-ready.
+These changes do **not** make the Student Workspace fully complete. Anatomy still uses fixed models, Physics still uses fixed scenarios rather than AI-generated specs, most business data remains in-memory, and live Supabase/provider behavior was not verified with credentials. The app should still be treated as not production-ready.

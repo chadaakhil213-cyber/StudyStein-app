@@ -66,6 +66,10 @@ test('student workspace enforces no quiz difficulty control and renders interact
   await expect(page.getByRole('button', { name: 'Export WebM Clip' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Load Schematic Demo' })).toHaveCount(0);
 
+  await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: 'Problem Visualizer' }).click();
+  await expect(page.getByRole('heading', { name: 'Problem Visualization & Guided Hints' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Visualize Problem' })).toBeDisabled();
+
   expect(errors).toEqual([]);
 });
 

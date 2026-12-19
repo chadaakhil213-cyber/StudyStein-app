@@ -38,6 +38,7 @@ import { AnimationStudio } from './AnimationStudio';
 import { AnatomyStudio } from './AnatomyStudio';
 import { PhysicsStudio } from './PhysicsStudio';
 import { VoiceStudio } from './VoiceStudio';
+import { ProblemVisualizer } from './ProblemVisualizer';
 
 type StudentTab =
   | 'notes'
@@ -45,6 +46,7 @@ type StudentTab =
   | 'animations'
   | 'anatomy'
   | 'physics'
+  | 'problem'
   | 'discovery'
   | 'call'
   | 'blurting'
@@ -358,6 +360,7 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
     { id: 'animations', label: 'Animations', icon: Film },
     { id: 'anatomy', label: '3D Anatomy', icon: HeartPulse },
     { id: 'physics', label: 'Physics Sim', icon: Atom },
+    { id: 'problem', label: 'Problem Visualizer', icon: Sparkles },
     { id: 'discovery', label: 'Videos & Research', icon: Youtube },
     { id: 'call', label: 'AI Call & Doubts', icon: PhoneCall },
     { id: 'blurting', label: 'Blurting Recall', icon: Brain },
@@ -672,6 +675,15 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
 
       {tab === 'anatomy' && <AnatomyStudio />}
       {tab === 'physics' && <PhysicsStudio />}
+      {tab === 'problem' && (
+        <ProblemVisualizer
+          topic={topic}
+          subject={subject}
+          grade={grade}
+          context={combinedSourceText}
+          onNotice={onNotice}
+        />
+      )}
 
       {tab === 'discovery' && (
         <div className="panel studio-card">

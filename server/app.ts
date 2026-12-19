@@ -36,6 +36,7 @@ import {
   generateAnimationPlan,
   generateDiagramVisual,
   generateLesson,
+  generateProblemVisualization,
   generateSmartNotes,
   generateStudentQuiz,
   generateTeacherAssessment,
@@ -713,6 +714,26 @@ app.post('/api/student/notes/export', async (req, res) => {
     res.type(formatMime[body.data.format]).send(buffer);
   } catch (error) {
     res.status(422).json({ error: errorMessage(error) });
+  }
+});
+
+// Student Blurting (Active Recall Evaluation)
+app.post('/api/student/problem-visualization', generateLimiter, async (req, res) => {
+  const body = z.object({
+    problemText: z.string().trim().min(10).max(5000),
+    subject: z.string().trim().min(1).max(100).default('General'),
+    grade: z.string().trim().min(1).max(40).default('9'),
+    context: z.string().max(16000).default(''),
+  }).safeParse(req.body);
+  if (!body.success) {
+    return res.status(400).json({ error: 'Enter the complete problem statement so StudyStein can identify givens and ambiguity.' });
+  }
+  try {
+    const result = await generateProblemVisualization(body.data);
+    res.json(result);
+  } catch (error) {
+    void captureServerError(error, { route: '/api/student/problem-visualization' });
+    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
   }
 });
 

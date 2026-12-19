@@ -21,7 +21,7 @@
 - **AI Call & Doubt Session**: Voice push-to-talk (Deepgram / Groq Whisper STT -> Tutor -> ElevenLabs/Browser TTS) with full text fallback.
 - **Blurting Active Recall**: Evaluates student memory dumps for conceptual coverage, missing ideas, misconceptions, and revision targets.
 - **Adaptive Student Knowledge Quiz & Progress Record**: Server-derived difficulty, server-authoritative grading, and recorded quiz/blurting evidence. Opening a page is not treated as mastery.
-- **Problem Visualization Panel**: Not implemented yet.
+- **Problem Visualization Panel**: AI-validated givens, unknowns, relationships, a generic node diagram, ambiguity questions, and progressive hints without revealing a final answer by default.
 
 ### Admin Workspace
 - Intentionally renders **"Not Configured Yet"** with no placeholder metrics or fake controls.

@@ -5,7 +5,7 @@ import { generateLesson, providerStatus } from './ai.js';
 import { extractHeadings } from './extract.js';
 import { makeAssessmentDocx, makeAssessmentPdf, makeNotesDocx, makeNotesPdf } from './exports.js';
 import { createDraftProject, createStudentQuizSession, db, setMaterialOwner } from './db.js';
-import { SmartNotesSchema, StudentQuizSchema, TeacherAssessmentSchema } from './types.js';
+import { ProblemVisualizationSchema, SmartNotesSchema, StudentQuizSchema, TeacherAssessmentSchema } from './types.js';
 import { randomUUID } from 'node:crypto';
 
 const trackedEnv = [
@@ -38,6 +38,47 @@ afterEach(() => {
 });
 
 describe('StudyStein platform APIs, schemas, and security checks', () => {
+  it('validates problem diagram references and rejects underspecified API input', async () => {
+    const visualization = {
+      problemRestatement: 'Find the unknown distance using the stated speed and time.',
+      given: [{ label: 'Speed', value: '4', unit: 'm/s', sourceQuote: 'speed is 4 m/s' }],
+      unknowns: ['distance'],
+      relationships: [{ name: 'Uniform motion', equation: 'distance = speed × time', explanation: 'Relates the given motion values.' }],
+      diagram: {
+        nodes: [
+          { id: 'speed', label: 'Speed: 4 m/s', x: 30, y: 50 },
+          { id: 'distance', label: 'Unknown distance', x: 70, y: 50 },
+        ],
+        edges: [{ from: 'speed', to: 'distance', label: 'and time' }],
+      },
+      assumptions: [],
+      clarificationQuestions: ['What is the duration?'],
+      hints: [
+        'Identify the relationship between speed, time, and distance.',
+        'Look for the duration needed to complete the relationship.',
+      ],
+    };
+    expect(ProblemVisualizationSchema.safeParse(visualization).success).toBe(true);
+    expect(ProblemVisualizationSchema.safeParse({
+      ...visualization,
+      diagram: { ...visualization.diagram, edges: [{ from: 'missing', to: 'distance', label: '' }] },
+    }).success).toBe(false);
+
+    const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/student/problem-visualization`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ problemText: 'too short' }),
+      });
+      expect(response.status).toBe(400);
+    } finally {
+      await new Promise(resolve => server.close(() => resolve(undefined)));
+    }
+  });
+
   it('retries once with schema feedback when a provider returns invalid structured output', async () => {
     process.env.AI_PROVIDER_ORDER = 'groq';
     process.env.GROQ_API_KEY = 'test-key';

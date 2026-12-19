@@ -4,6 +4,8 @@ All external APIs are orchestrated server-side in `server/ai.ts`, `server/provid
 
 Structured AI generation retries once when returned JSON fails parsing or its Zod schema, sending concise validation feedback. It then falls back to the next configured provider; the UI must surface failure rather than substitute sample content.
 
+`POST /api/student/problem-visualization` returns a validated problem breakdown and generic diagram data. It treats the submitted problem as authoritative, flags ambiguity, and supplies progressive hints rather than a solved answer.
+
 | Provider | Env Variable(s) | Purpose & Implementation |
 |---|---|---|
 | **Google Gemini** | `GEMINI_API_KEY`, `GEMINI_MODEL` | Primary structured generator via `@google/genai` `ai.interactions.create` (default `gemini-4-hydrogen`). |
