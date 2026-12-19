@@ -38,7 +38,7 @@ All provider keys are optional individually. At least one configured provider is
 |---|---|---|---|
 | `AI_PROVIDER_ORDER` | Optional | No | Comma-separated fallback order for structured AI generation. |
 | `GEMINI_API_KEY` | Optional provider key | **Secret** | Google AI Studio; Gemini structured generation. |
-| `GEMINI_MODEL` | Optional | No | Gemini model override; code default is `gemini-4-hydrogen`. |
+| `GEMINI_MODEL` | Optional | No | Gemini model override; code default is `gemini-2.0-flash`. |
 | `GROQ_API_KEY` | Optional provider key | **Secret** | Groq structured generation and Whisper speech-to-text fallback. |
 | `GROQ_MODEL` | Optional | No | Groq model override; code default is `llama-3.3-70b-versatile`. |
 | `OPENROUTER_API_KEY` | Optional provider key | **Secret** | OpenRouter fallback. |

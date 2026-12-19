@@ -1,7 +1,13 @@
-let inMemoryToken: string | null = null;
+const AUTH_TOKEN_KEY = 'studystein.auth.accessToken';
+
+let inMemoryToken: string | null =
+  typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(AUTH_TOKEN_KEY) : null;
 
 export function setAuthToken(token: string | null) {
   inMemoryToken = token;
+  if (typeof sessionStorage === 'undefined') return;
+  if (token) sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+  else sessionStorage.removeItem(AUTH_TOKEN_KEY);
 }
 
 export function getAuthToken(): string | null {

@@ -14,7 +14,7 @@ Gemini uses the `@google/genai` Interactions API with JSON MIME mode for structu
 
 | Provider | Env Variable(s) | Purpose & Implementation |
 |---|---|---|
-| **Google Gemini** | `GEMINI_API_KEY`, `GEMINI_MODEL` | Primary structured generator via `@google/genai` `ai.interactions.create` (default `gemini-4-hydrogen`). |
+| **Google Gemini** | `GEMINI_API_KEY`, `GEMINI_MODEL` | Primary structured generator via `@google/genai` `ai.interactions.create` (default `gemini-2.0-flash`). |
 | **Groq** | `GROQ_API_KEY`, `GROQ_MODEL` | Low-latency Llama 3.3 fallback for lessons/notes/quizzes + Whisper `whisper-large-v3-turbo` STT fallback. |
 | **OpenRouter** | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Multi-model OpenAI-compatible fallback (`HTTP-Referer` & `X-Title` headers); configured model must end with `:free`. |
 | **Mistral AI** | `MISTRAL_API_KEY`, `MISTRAL_MODEL` | Open-weights European LLM fallback (`api.mistral.ai/v1`). |

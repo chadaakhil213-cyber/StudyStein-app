@@ -110,7 +110,7 @@ function createGeminiClient() {
 }
 
 async function requestGemini(prompt: string, expectJson: boolean, systemInstruction: string): Promise<unknown> {
-  const model = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+  const model = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
   const ai = createGeminiClient();
   try {
     const interaction = await ai.interactions.create({

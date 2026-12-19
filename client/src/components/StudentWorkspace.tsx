@@ -1,4 +1,4 @@
-import { useMemo, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -56,21 +56,39 @@ type StudentTab =
 interface Props {
   onError: (msg: string) => void;
   onNotice: (msg: string) => void;
+  contextOwner?: string;
 }
 
-export function StudentWorkspace({ onError, onNotice }: Props) {
+export function StudentWorkspace({ onError, onNotice, contextOwner = 'local' }: Props) {
   const [tab, setTab] = useState<StudentTab>('notes');
-  const [topic, setTopic] = useState('');
-  const [subject, setSubject] = useState('Science');
-  const [grade, setGrade] = useState('9');
-  const [studyMode, setStudyMode] = useState<'first_time' | 'revision'>('first_time');
-  const [scope, setScope] = useState<'entire' | 'sections'>('entire');
-  const [selectedHeadings, setSelectedHeadings] = useState<string[]>([]);
-  const [manualSection, setManualSection] = useState('');
+  const contextKey = `studystein.study-context.${contextOwner}`;
+  const [savedContext] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem(contextKey) || '{}') as {
+        topic?: string;
+        subject?: string;
+        grade?: string;
+        studyMode?: 'first_time' | 'revision';
+        scope?: 'entire' | 'sections';
+        selectedHeadings?: string[];
+        manualSection?: string;
+        pastedText?: string;
+      };
+    } catch {
+      return {};
+    }
+  });
+  const [topic, setTopic] = useState(savedContext.topic || '');
+  const [subject, setSubject] = useState(savedContext.subject || 'Science');
+  const [grade, setGrade] = useState(savedContext.grade || '9');
+  const [studyMode, setStudyMode] = useState<'first_time' | 'revision'>(savedContext.studyMode || 'first_time');
+  const [scope, setScope] = useState<'entire' | 'sections'>(savedContext.scope || 'entire');
+  const [selectedHeadings, setSelectedHeadings] = useState<string[]>(savedContext.selectedHeadings || []);
+  const [manualSection, setManualSection] = useState(savedContext.manualSection || '');
 
   const [projectId, setProjectId] = useState('');
   const [materials, setMaterials] = useState<Material[]>([]);
-  const [pastedText, setPastedText] = useState('');
+  const [pastedText, setPastedText] = useState(savedContext.pastedText || '');
   const [uploadBusy, setUploadBusy] = useState(false);
 
   // Smart Notes
@@ -121,6 +139,23 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
     quizzes: Array<{ topic: string; score: number; total: number; weakConcepts: string[]; createdAt: string; evidenceType: 'quiz' }>;
     blurting: Array<{ topic: string; coverageScore: number; summary: string; createdAt: string; evidenceType: 'blurting' }>;
   }>({ quizzes: [], blurting: [] });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(contextKey, JSON.stringify({
+        topic,
+        subject,
+        grade,
+        studyMode,
+        scope,
+        selectedHeadings,
+        manualSection,
+        pastedText,
+      }));
+    } catch {
+      // Study context persistence is optional if browser storage is unavailable.
+    }
+  }, [contextKey, topic, subject, grade, studyMode, scope, selectedHeadings, manualSection, pastedText]);
 
   const availableHeadings = useMemo(() => {
     const set = new Set<string>();

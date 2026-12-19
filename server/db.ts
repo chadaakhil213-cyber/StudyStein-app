@@ -105,8 +105,56 @@ export const quizAttemptsStore: QuizAttemptRow[] = [];
 const studentQuizSessionsStore = new Map<string, StudentQuizSessionRow>();
 export const blurtingSessionsStore: BlurtingSessionRow[] = [];
 
+const localStatePath = path.join(path.dirname(databasePath), 'studystein-local-state.json');
+
+interface LocalState {
+  projects: ProjectRow[];
+  materials: MaterialRow[];
+  exports: ExportRow[];
+  quizAttempts: QuizAttemptRow[];
+  quizSessions: StudentQuizSessionRow[];
+  blurtingSessions: BlurtingSessionRow[];
+}
+
+export function persistLocalState() {
+  if (isVercel) return;
+  const state: LocalState = {
+    projects: Array.from(projectsStore.values()),
+    materials: Array.from(materialsStore.values()),
+    exports: Array.from(exportsStore.values()),
+    quizAttempts: [...quizAttemptsStore],
+    quizSessions: Array.from(studentQuizSessionsStore.values()),
+    blurtingSessions: [...blurtingSessionsStore],
+  };
+  try {
+    fs.mkdirSync(path.dirname(localStatePath), { recursive: true });
+    fs.writeFileSync(localStatePath, JSON.stringify(state), 'utf8');
+  } catch {
+    // The local filesystem may be read-only in constrained deployments.
+  }
+}
+
+function restoreLocalState() {
+  if (isVercel) return;
+  try {
+    if (!fs.existsSync(localStatePath)) return;
+    const state = JSON.parse(fs.readFileSync(localStatePath, 'utf8')) as Partial<LocalState>;
+    for (const project of state.projects || []) projectsStore.set(project.id, project);
+    for (const material of state.materials || []) materialsStore.set(material.id, material);
+    for (const item of state.exports || []) exportsStore.set(item.id, item);
+    quizAttemptsStore.splice(0, quizAttemptsStore.length, ...(state.quizAttempts || []));
+    for (const session of state.quizSessions || []) studentQuizSessionsStore.set(session.id, session);
+    blurtingSessionsStore.splice(0, blurtingSessionsStore.length, ...(state.blurtingSessions || []));
+  } catch {
+    // A damaged local state file must not prevent the application from starting.
+  }
+}
+
+restoreLocalState();
+
 export function createStudentQuizSession(row: StudentQuizSessionRow) {
   studentQuizSessionsStore.set(row.id, row);
+  persistLocalState();
 }
 
 export function getStudentQuizSession(id: string, userId?: string) {
@@ -116,6 +164,7 @@ export function getStudentQuizSession(id: string, userId?: string) {
 
 export function consumeStudentQuizSession(id: string) {
   studentQuizSessionsStore.delete(id);
+  persistLocalState();
 }
 
 function pickFields<T extends object>(row: T, selectClause: string): Record<string, unknown> {
@@ -209,6 +258,7 @@ export const db = {
             created_at,
             updated_at,
           });
+          persistLocalState();
           return { changes: 1 };
         }
         if (normalized.startsWith('UPDATE projects SET title=?,subject=?,grade=?,curriculum=?,prompt=?,lesson_json=?,status=?,updated_at=? WHERE id=?')) {
@@ -216,6 +266,7 @@ export const db = {
           const existing = projectsStore.get(id);
           if (!existing) return { changes: 0 };
           projectsStore.set(id, { ...existing, title, subject, grade, curriculum, prompt, lesson_json, status, updated_at });
+          persistLocalState();
           return { changes: 1 };
         }
         if (normalized.startsWith('UPDATE projects SET title=?,lesson_json=?,updated_at=? WHERE id=?')) {
@@ -223,6 +274,7 @@ export const db = {
           const existing = projectsStore.get(id);
           if (!existing) return { changes: 0 };
           projectsStore.set(id, { ...existing, title, lesson_json, updated_at });
+          persistLocalState();
           return { changes: 1 };
         }
         if (normalized.startsWith('DELETE FROM projects WHERE id=?')) {
@@ -232,19 +284,24 @@ export const db = {
             for (const [mid, m] of materialsStore) if (m.project_id === id) materialsStore.delete(mid);
             for (const [eid, e] of exportsStore) if (e.project_id === id) exportsStore.delete(eid);
           }
+          persistLocalState();
           return { changes: existed ? 1 : 0 };
         }
         if (normalized.startsWith('INSERT INTO materials')) {
           const [id, project_id, original_name, stored_name, mime_type, byte_size, extracted_text, extraction_method, page_count, created_at] = params as [string, string, string, string, string, number, string, string, number, string];
           materialsStore.set(id, { id, project_id, original_name, stored_name, mime_type, byte_size, extracted_text, extraction_method, page_count, created_at });
+          persistLocalState();
           return { changes: 1 };
         }
         if (normalized.startsWith('DELETE FROM materials WHERE id=?')) {
-          return { changes: materialsStore.delete(String(params[0])) ? 1 : 0 };
+          const changes = materialsStore.delete(String(params[0])) ? 1 : 0;
+          persistLocalState();
+          return { changes };
         }
         if (normalized.startsWith('INSERT INTO exports')) {
           const [id, project_id, format, file_name, file_path, status, created_at] = params as [string, string, string, string, string, string, string];
           exportsStore.set(id, { id, project_id, format, file_name, file_path, status, byte_size: 0, error: '', created_at, completed_at: null });
+          persistLocalState();
           return { changes: 1 };
         }
         if (normalized.startsWith('UPDATE exports SET status=?,byte_size=?,completed_at=? WHERE id=?')) {
@@ -252,6 +309,7 @@ export const db = {
           const existing = exportsStore.get(id);
           if (!existing) return { changes: 0 };
           exportsStore.set(id, { ...existing, status, byte_size, completed_at });
+          persistLocalState();
           return { changes: 1 };
         }
         if (normalized.startsWith('UPDATE exports SET status=?,error=?,completed_at=? WHERE id=?')) {
@@ -259,6 +317,7 @@ export const db = {
           const existing = exportsStore.get(id);
           if (!existing) return { changes: 0 };
           exportsStore.set(id, { ...existing, status, error, completed_at });
+          persistLocalState();
           return { changes: 1 };
         }
         return { changes: 0 };
@@ -277,6 +336,7 @@ export function createDraftProject(topic = 'Untitled lesson', ownerId?: string, 
     row.owner_id = ownerId;
     row.workspace_type = workspaceType;
   }
+  persistLocalState();
   return id;
 }
 
@@ -297,6 +357,7 @@ export function setProjectOwner(projectId: string, ownerId: string, workspaceTyp
   if (row) {
     row.owner_id = ownerId;
     row.workspace_type = workspaceType;
+    persistLocalState();
   }
 }
 
@@ -305,6 +366,7 @@ export function setMaterialOwner(materialId: string, ownerId: string, storagePat
   if (row) {
     row.owner_id = ownerId;
     if (storagePath) row.storage_path = storagePath;
+    persistLocalState();
   }
 }
 
@@ -313,6 +375,7 @@ export function setExportStoragePath(exportId: string, ownerId: string | undefin
   if (row) {
     if (ownerId) row.owner_id = ownerId;
     row.storage_path = storagePath;
+    persistLocalState();
   }
 }
 

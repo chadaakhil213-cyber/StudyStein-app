@@ -512,7 +512,12 @@ export default function App() {
 
           <Suspense fallback={<div className="studio-empty" role="status"><LoaderCircle size={24} className="spin" /><b>Opening workspace…</b></div>}>
             {workspaceRole === 'student' && view === 'create' && (
-              <StudentWorkspace onError={setError} onNotice={setNotice} />
+              <StudentWorkspace
+                key={authStatus.user?.userId || 'local'}
+                contextOwner={authStatus.user?.userId || 'local'}
+                onError={setError}
+                onNotice={setNotice}
+              />
             )}
 
             {workspaceRole === 'teacher' && view === 'create' && (

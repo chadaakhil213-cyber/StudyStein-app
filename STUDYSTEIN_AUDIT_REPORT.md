@@ -78,7 +78,7 @@ Actual server usage exists for:
 - Deployment/runtime: `NODE_ENV`, `VERCEL`, `PORT`, `APP_ORIGIN`.
 - Storage: `MAX_UPLOAD_MB`, `DATABASE_PATH`, `UPLOAD_DIR`, `EXPORT_DIR`, `OCR_LANG`.
 
-The `.env.example` has every listed variable, but at least `GEMINI_MODEL=gemini-4-hydrogen` is not supported by evidence in this repository and requires live-provider verification.
+The `.env.example` has every listed variable, with `GEMINI_MODEL=gemini-2.0-flash` used as the fallback. Live-provider verification is still required for the selected account/model.
 
 ## 2. Complete Feature Inventory and Status
 
@@ -181,7 +181,7 @@ The `.env.example` has every listed variable, but at least `GEMINI_MODEL=gemini-
 ### H-7. Live AI provider configuration is unverified and defaults include a suspicious Gemini model
 
 - **Affected:** `.env.example`, `server/ai.ts`
-- **Evidence:** No provider credentials were configured or used. `.env.example` defaults `GEMINI_MODEL=gemini-4-hydrogen`, and the audit did not find evidence that this model exists or is valid.
+- **Evidence:** No provider credentials were configured or used. `.env.example` now defaults `GEMINI_MODEL=gemini-2.0-flash`; live-provider verification remains pending.
 - **Impact:** A deployment may report no usable provider or fail every Gemini call before fallback.
 - **Fix:** Replace with a verified available model, require explicit model configuration, add live provider smoke tests, and document provider-specific model availability.
 

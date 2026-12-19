@@ -25,6 +25,7 @@ import {
   listProjectsForUser,
   nowIso,
   blurtingSessionsStore,
+  persistLocalState,
   quizAttemptsStore,
   setExportStoragePath,
   setMaterialOwner,
@@ -829,6 +830,7 @@ app.post('/api/student/blurting', requireAnyUser, generateLimiter, async (req, r
       summary: result.evaluation.conceptualSummary,
       createdAt: nowIso(),
     });
+    persistLocalState();
     res.json(result);
   } catch (error) {
     void captureServerError(error, { route: '/api/student/blurting' });
@@ -1053,6 +1055,7 @@ app.post('/api/student/quiz/grade', requireAnyUser, async (req, res) => {
     consumeStudentQuizSession(body.data.quizId);
   }
   quizAttemptsStore.push(attempt);
+  persistLocalState();
   res.json(gradeResult);
 });
 
