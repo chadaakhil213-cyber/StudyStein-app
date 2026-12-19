@@ -40,8 +40,9 @@ The repository has a passing local build, unit suite, export smoke test, desktop
 
 ## 4. Commit hashes
 
-- Prior visual-learning implementation: `e103f05`
-- Session/persistence fixes: `207cf87`
+- Visual-learning implementation: `f41368d`
+- Session/persistence fixes: `85072ff`
+- Release report: `18cc2ac`
 - Cherry-picked source commit: `f41368d160c0edf36364dfcc60ffac1d997ab230`
 
 ## 5. Final test results
