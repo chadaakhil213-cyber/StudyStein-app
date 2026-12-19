@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -27,9 +27,9 @@ import {
 } from 'lucide-react';
 import { api, setAuthToken } from './api';
 import type { ExportItem, Format, Lesson, Material, Project, WorkspaceRole } from './types';
-import { StudentWorkspace } from './components/StudentWorkspace';
-import { TeacherWorkspace } from './components/TeacherWorkspace';
 import { AdminWorkspace } from './components/AdminWorkspace';
+const StudentWorkspace = lazy(() => import('./components/StudentWorkspace').then(module => ({ default: module.StudentWorkspace })));
+const TeacherWorkspace = lazy(() => import('./components/TeacherWorkspace').then(module => ({ default: module.TeacherWorkspace })));
 
 const formatLabels: Record<Format, string> = {
   pptx: 'Editable PowerPoint',
@@ -510,45 +510,47 @@ export default function App() {
 
           {workspaceRole === 'admin' && view === 'create' && <AdminWorkspace />}
 
-          {workspaceRole === 'student' && view === 'create' && (
-            <StudentWorkspace onError={setError} onNotice={setNotice} />
-          )}
+          <Suspense fallback={<div className="studio-empty" role="status"><LoaderCircle size={24} className="spin" /><b>Opening workspace…</b></div>}>
+            {workspaceRole === 'student' && view === 'create' && (
+              <StudentWorkspace onError={setError} onNotice={setNotice} />
+            )}
 
-          {workspaceRole === 'teacher' && view === 'create' && (
-            <TeacherWorkspace
-              topic={topic}
-              setTopic={setTopic}
-              subject={subject}
-              setSubject={setSubject}
-              grade={grade}
-              setGrade={setGrade}
-              curriculum={curriculum}
-              setCurriculum={setCurriculum}
-              prompt={prompt}
-              setPrompt={setPrompt}
-              outputs={outputs}
-              toggleFormat={toggleFormat}
-              projectId={projectId}
-              materials={materials}
-              pastedText={pastedText}
-              setPastedText={setPastedText}
-              uploadBusy={uploadBusy}
-              uploadError={uploadError}
-              onFileChange={onFileChange}
-              removeMaterial={removeMaterial}
-              busy={busy}
-              busyLabel={busyLabel}
-              generate={generate}
-              lesson={lesson}
-              setLesson={setLesson}
-              saveLesson={saveLesson}
-              exportMore={exportMore}
-              exportsList={exportsList}
-              onOpenExports={() => setView('exports')}
-              onError={setError}
-              onNotice={setNotice}
-            />
-          )}
+            {workspaceRole === 'teacher' && view === 'create' && (
+              <TeacherWorkspace
+                topic={topic}
+                setTopic={setTopic}
+                subject={subject}
+                setSubject={setSubject}
+                grade={grade}
+                setGrade={setGrade}
+                curriculum={curriculum}
+                setCurriculum={setCurriculum}
+                prompt={prompt}
+                setPrompt={setPrompt}
+                outputs={outputs}
+                toggleFormat={toggleFormat}
+                projectId={projectId}
+                materials={materials}
+                pastedText={pastedText}
+                setPastedText={setPastedText}
+                uploadBusy={uploadBusy}
+                uploadError={uploadError}
+                onFileChange={onFileChange}
+                removeMaterial={removeMaterial}
+                busy={busy}
+                busyLabel={busyLabel}
+                generate={generate}
+                lesson={lesson}
+                setLesson={setLesson}
+                saveLesson={saveLesson}
+                exportMore={exportMore}
+                exportsList={exportsList}
+                onOpenExports={() => setView('exports')}
+                onError={setError}
+                onNotice={setNotice}
+              />
+            )}
+          </Suspense>
 
           {view === 'projects' && (
             <section className="content-view">

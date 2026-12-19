@@ -56,6 +56,10 @@ test('student workspace enforces no quiz difficulty control and renders interact
   await expect(page.getByRole('heading', { name: 'Student Knowledge Check' })).toBeVisible();
   await expect(page.getByLabel(/difficulty/i)).toHaveCount(0);
 
+  await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: '3D Anatomy' }).click();
+  await expect(page.getByRole('heading', { name: 'Human Heart' })).toBeVisible();
+  await expect(page.getByText(/Simplified illustrative model only/)).toBeVisible();
+
   // Check Physics Sim & Animation Studio render cleanly
   await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: 'Physics Sim' }).click();
   await expect(page.getByRole('heading', { name: 'Nonlinear Simple Pendulum (RK4 Integration)' })).toBeVisible();

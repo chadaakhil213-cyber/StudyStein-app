@@ -8,7 +8,7 @@
 
 ## Authentication & Authorization (Supabase + RLS)
 - Schema and Row-Level Security policies live in `supabase/migrations/001_initial_schema.sql`.
-- Apply `supabase/migrations/002_student_quiz_sessions_server_only.sql` to existing Supabase installations. Quiz sessions contain answer keys and intentionally have no client RLS policy; only the trusted service role reads or writes them.
+- Apply `supabase/migrations/002_student_quiz_sessions_server_only.sql` and `003_recoverable_quiz_grades.sql` to existing Supabase installations, in order. Quiz sessions contain answer keys and intentionally have no client RLS policy; only the trusted service role reads or writes them. Migration 003 adds a nullable stored grade result for safe retry recovery.
 - Optional Supabase Auth tokens are verified server-side via `resolveAuthContext(req)` using `Authorization: Bearer <token>`, stored in JS memory only (`client/src/api.ts`), never `localStorage`.
 - `profiles.role` is protected against self-escalation in RLS `WITH CHECK` policies.
 - User ownership checks (`assertProjectOwnership`, `materialRow.owner_id`, `exportRow.owner_id`) enforce per-user isolation on reads, updates, deletes, and export downloads when authentication is active.

@@ -68,6 +68,7 @@ create table if not exists public.quiz_attempts (
   score integer not null,
   total integer not null,
   weak_concepts jsonb not null default '[]'::jsonb,
+  grade_result jsonb,
   created_at timestamptz not null default now()
 );
 

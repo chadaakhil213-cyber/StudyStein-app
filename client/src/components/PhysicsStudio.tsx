@@ -164,9 +164,9 @@ export function PhysicsStudio() {
           st.history.push({ t: st.t, v1: speed, v2: nr });
           if (st.history.length > 180) st.history.shift();
           setTelemetry({
-            'Orbital Radius r': `${nr.toFixed(2)} AU`,
-            'Orbital Speed v': `${speed.toFixed(2)} units/s`,
-            'Specific Energy': `${(0.5 * speed * speed - GM / nr).toFixed(2)}`,
+            'Orbital Radius r': `${nr.toFixed(2)} normalized distance units`,
+            'Orbital Speed v': `${speed.toFixed(2)} normalized distance units/s`,
+            'Specific Energy': `${(0.5 * speed * speed - GM / nr).toFixed(2)} normalized units²/s²`,
             'Elapsed': `${st.t.toFixed(1)} s`,
           });
         }
@@ -333,12 +333,12 @@ export function PhysicsStudio() {
     pendulum: {
       title: 'Nonlinear Simple Pendulum (RK4 Integration)',
       equation: 'd²θ/dt² = -(g / L) sin(θ)',
-      note: 'Idealized model: assumes a massless rigid rod, point bob, and zero pivot friction or air resistance.',
+      note: 'Idealized model: assumes a massless rigid rod, a 1 kg point bob for the energy graph, and zero pivot friction or air resistance.',
     },
     projectile: {
       title: '2D Projectile Kinematics & Drag',
       equation: 'a_x = -k·|v|·v_x,  a_y = -g - k·|v|·v_y',
-      note: 'Idealized uniform gravity over flat ground; toggle Quadratic Air Drag to compare vacuum vs atmospheric trajectories.',
+      note: 'Idealized uniform gravity over flat ground; the enabled quadratic drag coefficient is illustrative, not calibrated to a specific object or atmosphere.',
     },
     wave: {
       title: 'Wave Superposition & Beats',

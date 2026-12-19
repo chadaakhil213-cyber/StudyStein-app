@@ -873,6 +873,24 @@ app.post('/api/student/quiz/grade', async (req, res) => {
     return res.status(503).json({ error: 'Persistent quiz grading requires Supabase server credentials.' });
   }
 
+  if (admin && auth?.userId) {
+    const { data: savedAttempt, error } = await admin.from('quiz_attempts')
+      .select('grade_result')
+      .eq('quiz_session_id', body.data.quizId)
+      .eq('user_id', auth.userId)
+      .maybeSingle();
+    if (error) return res.status(502).json({ error: 'Could not check whether this quiz was already graded.' });
+    if (savedAttempt?.grade_result) {
+      const { error: cleanupError } = await admin.from('student_quiz_sessions').delete()
+        .eq('id', body.data.quizId)
+        .eq('user_id', auth.userId);
+      if (cleanupError) {
+        void captureServerError(cleanupError, { route: '/api/student/quiz/grade' });
+      }
+      return res.json(savedAttempt.grade_result);
+    }
+  }
+
   let quiz: ReturnType<typeof StudentQuizSchema.parse> | undefined;
   let ownerId: string | undefined;
   if (admin && auth?.userId) {
@@ -937,6 +955,17 @@ app.post('/api/student/quiz/grade', async (req, res) => {
     weakConcepts,
     createdAt: nowIso(),
   };
+  const recommendations = weakConcepts.length
+    ? weakConcepts.map(c => `Revisit "${c}" in Smart Notes or practice explaining it in Blurting before retaking.`)
+    : ['Strong mastery across all tested concepts. Try Blurting from memory to lock in long-term retention.'];
+  const gradeResult = {
+    score,
+    total: questions.length,
+    percentage: Math.round((score / Math.max(questions.length, 1)) * 100),
+    weakConcepts,
+    recommendations,
+    breakdown,
+  };
   if (admin && auth?.userId) {
     const { error } = await admin.from('quiz_attempts').insert({
       user_id: auth.userId,
@@ -947,27 +976,24 @@ app.post('/api/student/quiz/grade', async (req, res) => {
       score,
       total: questions.length,
       weak_concepts: weakConcepts,
+      grade_result: gradeResult,
     });
-    if (error) return res.status(502).json({ error: 'Your answers were graded but could not be saved to your progress record.' });
+    if (error) {
+      const { data: savedAttempt } = await admin.from('quiz_attempts')
+        .select('grade_result')
+        .eq('quiz_session_id', body.data.quizId)
+        .eq('user_id', auth.userId)
+        .maybeSingle();
+      if (savedAttempt?.grade_result) return res.json(savedAttempt.grade_result);
+      return res.status(502).json({ error: 'Your answers were graded but could not be saved to your progress record.' });
+    }
     const { error: deleteError } = await admin.from('student_quiz_sessions').delete().eq('id', body.data.quizId).eq('user_id', auth.userId);
     if (deleteError) return res.status(502).json({ error: 'Your score was saved, but the quiz session could not be closed. Contact support before retrying.' });
   } else {
     consumeStudentQuizSession(body.data.quizId);
   }
   quizAttemptsStore.push(attempt);
-
-  const recommendations = weakConcepts.length
-    ? weakConcepts.map(c => `Revisit "${c}" in Smart Notes or practice explaining it in Blurting before retaking.`)
-    : ['Strong mastery across all tested concepts. Try Blurting from memory to lock in long-term retention.'];
-
-  res.json({
-    score,
-    total: questions.length,
-    percentage: Math.round((score / Math.max(questions.length, 1)) * 100),
-    weakConcepts,
-    recommendations,
-    breakdown,
-  });
+  res.json(gradeResult);
 });
 
 app.get('/api/student/progress', async (req, res) => {

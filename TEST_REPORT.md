@@ -9,7 +9,7 @@
 | **TypeScript Lint / Typecheck** | `npm run lint` | **PASS** | `tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.client.json --noEmit` exited `0`. |
 | **Full Build (Server + Client)** | `npm run build` | **PASS** | Compiled `dist/server/*` and `dist/client/*` (1,593 modules). |
 | **Vercel Client Build** | `npm run build:vercel` | **PASS** | Built `dist/client/index.html` + JS/CSS chunks for Vercel `outputDirectory`. |
-| **Vitest Suite** | `npm test` | **PASS (37/37)** | 5 server test files passed. Includes schema-feedback retry, rejection of non-free OpenRouter models, server-authoritative quiz grading, incomplete-answer rejection, progress evidence, problem diagram validation, and cross-owner material rejection. |
+| **Vitest Suite** | `npm test` | **PASS (40/40)** | 5 server test files passed. Includes schema-feedback retry, OpenRouter auth/timeout fallback, recoverable quiz grading after a cleanup failure, server-authoritative grading, progress evidence, problem diagram validation, and cross-owner material rejection. |
 | **Production Download Smoke** | `npm run test:download` | **PASS** | Built production server, exported `Download-verification-lesson.pptx` (`105142 bytes`), fetched over HTTP 200, and validated PPTX ZIP XML contents. |
 | **Live HTTP Endpoint Probing** | `curl` against `127.0.0.1:3000` | **PASS (Expected Error Handling)** | `/api/health` returned `200`; `/api/status` returned booleans only; `/api/student/quiz` with `difficulty` returned `HTTP 400`; `/api/diagrams/generate` returned sanitized upstream error (`API key not valid`) without secret leakage; `/api/openalex` hit `HTTP 429` rate limiting on shared sandbox IP without `OPENALEX_API_KEY`. |
 | **Playwright Browser E2E** | `npm run test:e2e` | **PASS (8/8)** | Desktop and mobile smoke flows passed, including student quiz difficulty visibility, current physics UI, no animation demo fallback, and unauthenticated Admin workspace denial. |
@@ -21,6 +21,19 @@
 |---|---|---|---|
 | **Clean dependency install** | `npm ci` | **PASS** | Installed 382 packages; npm reported 0 vulnerabilities. npm printed non-blocking install-script approval warnings for esbuild, ffmpeg-static, tesseract.js, and protobufjs. |
 | **TypeScript checks** | `npm run typecheck` | **PASS** | Server and client TypeScript checks exited `0`. |
-| **Server tests** | `npm test` | **PASS (37/37)** | 5 test files passed, including added quiz/session, progress, problem visualization schema, notes ownership, AI schema-retry, and OpenRouter free-model checks. |
-| **Production build** | `npm run build` | **PASS** | Server TypeScript and Vite production build succeeded (1,593 modules). Vite warns that the main client JS chunk is about 958 kB and exceeds its 500 kB advisory threshold. |
+| **Server tests** | `npm test` | **PASS (40/40)** | 5 test files passed, including persistent quiz retry recovery, progress, problem visualization schema, notes ownership, and mocked AI provider fallback checks. |
+| **Production build** | `npm run build` | **PASS** | Final build: main entry JS is 260.60 kB (80.21 kB gzip), Student Workspace is 41.94 kB, Teacher Workspace is 26.23 kB, and the shared studio chunk is 632.53 kB (162.25 kB gzip), above Vite's 500 kB advisory threshold. Anatomy is statically included in workspace code after the nested lazy boundary failed the desktop browser flow. |
+| **Dependency audit** | `npm audit --audit-level=low` | **PASS (0 vulnerabilities)** | Full production and development dependency graph checked. |
+| **GitHub Secret Scanning** | GitHub API | **UNAVAILABLE** | Secret Scanning is disabled for this repository (HTTP 404). Local source/bundle pattern checks are not equivalent to Secret Scanning. |
 | **Live provider/auth checks** | Not run | **NOT TESTED** | Supabase and external provider credentials were not used for these tests; auth route behavior is tested with a mocked Supabase module. |
+
+## Second-Stage Verification — Final Results
+
+| Check | Command | Outcome | Notes |
+|---|---|---|---|
+| TypeScript checks | `npm run typecheck` | **PASS** | Server and client checks exited `0`. |
+| Server unit tests | `npm test` | **PASS (40/40)** | 5 test files passed. |
+| Desktop/mobile browser tests | `npm run test:e2e` | **PASS (8/8)** | Student Anatomy, Physics, and Animation navigation passed on desktop and mobile. |
+| Final production build | `npm run build` | **PASS** | Main entry 260.60 kB (80.21 kB gzip); largest shared studio chunk 632.53 kB (162.25 kB gzip), with Vite's >500 kB advisory warning. |
+| Dependency audit | `npm audit --audit-level=low` | **PASS (0 vulnerabilities)** | No dependency manifest changes were made. |
+| Supabase/Gemini/OpenRouter live verification | Not run | **BLOCKED** | Credentials were absent. No migration or external API call was attempted. |

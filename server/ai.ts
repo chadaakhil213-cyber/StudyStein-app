@@ -97,7 +97,7 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
 function createGeminiClient() {
   return new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY!,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: timeoutMs },
   });
 }
 
