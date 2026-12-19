@@ -16,7 +16,7 @@
 - **Smart & Sequential Series Notes**: Structured summaries, definitions, worked examples, comparison tables, sequential series notes with continuity bridges, and PDF/DOCX export.
 - **Interactive Mind Map Studio**: Zoomable, pannable, collapsible SVG hierarchy tree with node inspector and SVG/PNG/HTML export.
 - **Educational Animations Studio**: AI-generated scene plans rendered with a generic sequence canvas, live subtitles, optional narration, and WebM recording export. Generation requires a configured AI provider; there is no demo-content fallback.
-- **3D Anatomy & Physics Studios**: Interactive prototype studios. Their anatomy models and physics scenarios are still fixed presets, not AI-generated topic-specific specifications.
+- **3D Anatomy & Physics Studios**: Interactive prototype studios. Anatomy models and physics scenarios currently use fixed specifications/presets, not topic-generated AI specifications. The planned cross-subject 3D Explorer and Simulation Lab architecture is documented in [STUDYSTEIN_VISUAL_LEARNING_ARCHITECTURE.md](STUDYSTEIN_VISUAL_LEARNING_ARCHITECTURE.md); it is not implemented yet.
 - **Video & Research Discovery**: Official YouTube Data API v3 search and OpenAlex scholarly papers search.
 - **AI Call & Doubt Session**: Voice push-to-talk (Deepgram / Groq Whisper STT -> Tutor -> ElevenLabs/Browser TTS) with full text fallback.
 - **Blurting Active Recall**: Evaluates student memory dumps for conceptual coverage, missing ideas, misconceptions, and revision targets.
@@ -48,6 +48,8 @@ Open `http://127.0.0.1:3000`. The unified server builds and serves both the Reac
 ## Additional Guides
 
 - `VERCEL_DEPLOYMENT.md` — Vercel serverless architecture, environment variables, and MP4 worker note.
+- `ARCHITECTURE.md` — Current runtime, API, persistence, and visual studio boundaries.
+- `STUDYSTEIN_VISUAL_LEARNING_ARCHITECTURE.md` — Proposed future architecture for broader AI-generated 3D and simulation experiences.
 - `API_INTEGRATIONS.md` — Details for all 13 provider integrations and fallback behavior.
 - `SECURITY.md` — Security boundaries, RLS policies, and secret-handling rules.
 - `TEST_REPORT.md` — Exact observed build, unit, integration, and browser test status.

@@ -1,25 +1,24 @@
 # Architecture
 
-StudyStein uses Vite + React + TypeScript in `client/`, a loopback-only Express + TypeScript API in `server/`, and a local SQLite database. Shared validated lesson/output schemas live in `server/types.ts`. Runtime-generated data is kept under `data/` and `storage/` and excluded from Git.
+StudyStein is a React 19 + Vite client backed by an Express + TypeScript API. The client lives in `client/`; API routes and provider integrations live in `server/`. `server/index.ts` runs the local Node server, while `api/index.ts` exposes the app to Vercel.
 
-## Request flow
+## Runtime boundaries
 
-1. The browser submits topic, educational details, one natural-language prompt, selected outputs, and optionally extracted-source identifiers.
-2. `server/extract.ts` parses PDF/DOCX/PPTX locally or runs OCR on image/scanned files. It stores extracted text with the project and material record, preserving PDF page and PowerPoint slide references when available.
-3. `server/ai.ts` sends source text to one server-side AI provider at a time in configured fallback order. The response is parsed and validated by `LessonSchema` before being saved.
-4. `server/exports.ts` produces presentation, document, PDF, interactive HTML ZIP, or a scene-based MP4. Each job is recorded as processing/complete/failed in SQLite and checked for a readable non-empty file before becoming downloadable.
-5. Downloads are served through an opaque export ID and are resolved only inside the configured export directory.
+- `client/src/App.tsx` selects the authenticated workspace; `StudentWorkspace.tsx` and `TeacherWorkspace.tsx` compose the feature studios.
+- `server/app.ts` owns input validation, authentication/role gates, rate limits, API routes, and response/error handling.
+- `server/ai.ts` routes generation to configured server-side AI providers and validates structured results with schemas from `server/types.ts`.
+- `server/providers.ts` contains voice, discovery, and email adapters; `server/supabase.ts` handles server-side Supabase Auth, database, and private Storage access.
+- `server/exports.ts` implements the supported file exporters; `server/extract.ts` parses uploaded learning materials.
+- No model-generated JavaScript, HTML, or executable SVG is an intended extension point. Generated content must remain data that passes a schema and is consumed by a fixed renderer.
 
-## Main modules
+## Persistence
 
-- `server/index.ts`: input validation, security middleware, API, source ownership, rate limits and protected download route.
-- `server/db.ts`: schema setup, path resolution and local storage directories.
-- `server/ai.ts`: provider-independent JSON lesson and tutor calls.
-- `server/extract.ts`: material extraction and OCR.
-- `server/exports.ts`: PPTX/Open XML, PDFKit, DOCX Open XML, FFmpeg MP4 and self-contained ZIP renderers.
-- `client/src/App.tsx`: creation workspace, preview/edit, projects, exports, tutor and YouTube discovery.
-- `public/sw.js`: app-shell-only PWA cache policy.
+`server/db.ts` currently provides in-process map-backed project/material/export state and local filesystem paths; it is not a durable SQLite repository. Supabase is configured for Auth, private Storage helpers, and student quiz/Blurting evidence, but broader projects, materials, and exports do not yet have end-to-end durable Supabase repository operations. Vercel serverless memory and temporary files must not be treated as persistent storage.
 
-## Data model
+Database schemas and row-level policies are in `supabase/migrations/`. Read `SECURITY.md` and `STUDENT_WORKSPACE_VERIFICATION_REPORT.md` before applying migrations; live policy behavior requires staging verification.
 
-`projects` stores lesson inputs/validated content; `materials` stores generated storage names, extraction results and source metadata; `exports` stores format, status, local file reference, byte count and safe failure reason. Foreign keys cascade on project removal; no remove action is exposed in this milestone. Authentication and user isolation are intentionally not implied: this is a single-user local prototype and binds only to loopback by default.
+## Visual learning studios
+
+The current Anatomy Studio uses fixed specifications and Three.js rendering in `client/src/components/AnatomyStudio.tsx`. The current Physics Studio contains four fixed simulation modes and their numerical integration, controls, telemetry, and canvas graphs in `client/src/components/PhysicsStudio.tsx`. Neither currently requests an AI-generated anatomy or physics specification.
+
+The target architecture, supported specification boundaries, fallback behavior, and staged migration are documented in [STUDYSTEIN_VISUAL_LEARNING_ARCHITECTURE.md](STUDYSTEIN_VISUAL_LEARNING_ARCHITECTURE.md). That document describes a future direction, not implemented functionality.
