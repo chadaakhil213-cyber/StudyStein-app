@@ -9,6 +9,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { requireAnyUser, requireTeacher, teacherCodeMatches } from './authz.js';
 import {
   createDraftProject,
   db,
@@ -110,6 +111,14 @@ const generateLimiter = rateLimit({
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   message: { error: 'Generation limit reached. Wait a few minutes and try again.' },
+});
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many authentication attempts. Wait a few minutes and try again.' },
 });
 
 const allowedExts = new Set(['.pdf', '.docx', '.pptx', '.jpg', '.jpeg', '.png']);
@@ -251,13 +260,12 @@ app.get('/api/status', (_req, res) => {
     local: {
       database: true,
       ocr: true,
-      mp4: !isVercel || Boolean(process.env.RENDER_WORKER_URL),
+      mp4: !isVercel,
       localOnly: !sb.configured && !isVercel,
     },
     deployment: {
       platform: isVercel ? 'vercel' : 'local',
       supabase: sb,
-      renderWorkerConfigured: Boolean(process.env.RENDER_WORKER_URL),
     },
   });
 });
@@ -273,17 +281,28 @@ app.get('/api/auth/status', async (req, res) => {
   });
 });
 
-app.post('/api/auth/signup', async (req, res) => {
+app.post('/api/auth/signup', authLimiter, async (req, res) => {
   const body = z.object({
     email: z.string().email(),
     password: z.string().min(8).max(128),
     displayName: z.string().trim().min(1).max(80).optional(),
     role: z.enum(['student', 'teacher']).default('student'),
+    teacherCode: z.string().max(256).optional(),
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Provide a valid email and password (min 8 chars).' });
 
+  if (body.data.role === 'teacher') {
+    const expectedCode = process.env.TEACHER_SIGNUP_CODE;
+    if (!expectedCode) return res.status(403).json({ error: 'Teacher sign-up is not enabled. Contact the StudyStein owner.' });
+    if (!teacherCodeMatches(body.data.teacherCode, expectedCode)) {
+      return res.status(403).json({ error: 'The teacher sign-up code is incorrect.' });
+    }
+  }
+
   const anon = getSupabaseAnon();
   if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+  const admin = getSupabaseAdmin();
+  if (!admin) return res.status(503).json({ error: 'Supabase server credentials are required to create an account profile.' });
 
   const { data, error } = await anon.auth.signUp({
     email: body.data.email,
@@ -291,23 +310,36 @@ app.post('/api/auth/signup', async (req, res) => {
   });
   if (error) return res.status(400).json({ error: error.message });
 
-  const admin = getSupabaseAdmin();
   if (admin && data.user) {
-    await admin.from('profiles').upsert({
+    const { error: profileError } = await admin.from('profiles').upsert({
       id: data.user.id,
       email: body.data.email,
       display_name: body.data.displayName || '',
       role: body.data.role,
-    });
+    }, { onConflict: 'id', ignoreDuplicates: true });
+    if (profileError) return res.status(502).json({ error: 'Account created, but its profile could not be saved. Contact the StudyStein owner.' });
+  }
+
+  let savedRole: 'student' | 'teacher' | 'admin' = 'student';
+  if (data.user) {
+    const { data: profile, error: profileReadError } = await admin
+      .from('profiles')
+      .select('role')
+      .eq('id', data.user.id)
+      .maybeSingle();
+    if (profileReadError || !profile || !['student', 'teacher', 'admin'].includes(profile.role)) {
+      return res.status(502).json({ error: 'Account created, but its role could not be verified. Contact the StudyStein owner.' });
+    }
+    savedRole = profile.role;
   }
   res.status(201).json({
-    user: data.user ? { userId: data.user.id, email: data.user.email, role: body.data.role } : null,
+    user: data.user ? { userId: data.user.id, email: data.user.email, role: savedRole } : null,
     accessToken: data.session?.access_token || null,
     needsEmailVerification: !data.session,
   });
 });
 
-app.post('/api/auth/signin', async (req, res) => {
+app.post('/api/auth/signin', authLimiter, async (req, res) => {
   const body = z.object({
     email: z.string().email(),
     password: z.string().min(1).max(128),
@@ -337,6 +369,20 @@ app.post('/api/auth/signin', async (req, res) => {
     user: { userId: data.user.id, email: data.user.email || '', role },
   });
 });
+
+app.use('/api/materials', requireAnyUser);
+app.use('/api/student', requireAnyUser);
+app.use('/api/animation', requireAnyUser);
+app.use('/api/diagrams', requireAnyUser);
+app.use('/api/tutor', requireAnyUser);
+app.use('/api/voice', requireAnyUser);
+app.use('/api/youtube', requireAnyUser);
+app.use('/api/openalex', requireAnyUser);
+app.use('/api/projects', requireAnyUser);
+app.use('/api/exports', requireAnyUser);
+app.use('/api/generate', requireTeacher);
+app.use('/api/teacher', requireTeacher);
+app.use('/api/share', requireTeacher);
 
 // Material upload & heading extraction
 app.post('/api/materials/upload', upload.array('files', 10), async (req, res) => {
@@ -539,29 +585,31 @@ app.get('/api/projects/:id', async (req, res) => {
   });
 });
 
-app.put('/api/projects/:id/lesson', async (req, res) => {
+app.put('/api/projects/:id/lesson', requireTeacher, async (req, res) => {
   const auth = await resolveAuthContext(req);
-  const project = rowProject(req.params.id);
-  if (!project || !assertProjectOwnership(req.params.id, auth?.userId)) {
+  const projectId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
+  const project = rowProject(projectId);
+  if (!project || !assertProjectOwnership(projectId, auth?.userId)) {
     return res.status(404).json({ error: 'Project not found.' });
   }
   const parsed = LessonSchema.safeParse(req.body.lesson);
   if (!parsed.success) return res.status(400).json({ error: 'Lesson structure is invalid.', details: parsed.error.flatten() });
-  db.prepare('UPDATE projects SET title=?,lesson_json=?,updated_at=? WHERE id=?').run(parsed.data.title, JSON.stringify(parsed.data), nowIso(), req.params.id);
+  db.prepare('UPDATE projects SET title=?,lesson_json=?,updated_at=? WHERE id=?').run(parsed.data.title, JSON.stringify(parsed.data), nowIso(), projectId);
   res.json({ ok: true, lesson: parsed.data });
 });
 
-app.post('/api/projects/:id/exports', async (req, res) => {
+app.post('/api/projects/:id/exports', requireTeacher, async (req, res) => {
   const auth = await resolveAuthContext(req);
-  const project = rowProject(req.params.id);
-  if (!project || !assertProjectOwnership(req.params.id, auth?.userId)) {
+  const projectId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
+  const project = rowProject(projectId);
+  if (!project || !assertProjectOwnership(projectId, auth?.userId)) {
     return res.status(404).json({ error: 'Project not found.' });
   }
   if (!project.lesson_json) return res.status(409).json({ error: 'Generate lesson content before exporting.' });
   const formats = z.array(z.enum(outputFormats)).min(1).max(6).safeParse(req.body.formats);
   if (!formats.success) return res.status(400).json({ error: 'Select one or more supported export formats.' });
   try {
-    const files = await createExports(req.params.id, LessonSchema.parse(JSON.parse(String(project.lesson_json))), formats.data, auth?.userId);
+    const files = await createExports(projectId, LessonSchema.parse(JSON.parse(String(project.lesson_json))), formats.data, auth?.userId);
     res.json({ exports: files });
   } catch (error) {
     res.status(422).json({ error: errorMessage(error) });

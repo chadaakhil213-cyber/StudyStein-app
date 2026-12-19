@@ -14,7 +14,7 @@ When `process.env.VERCEL` is truthy:
 
 ## MP4 Video Rendering on Vercel
 - Bundled `ffmpeg-static` renders full H.264 MP4 files in local/container Node environments.
-- Because Vercel Serverless Functions cannot run multi-frame FFmpeg video encoding reliably within execution/memory limits, `/api/projects/:id/exports` cleanly refuses server-side `mp4` when `VERCEL=1` unless `RENDER_WORKER_URL` is configured, directing users to **Interactive Film (ZIP)**, **Animated PPTX**, or in-browser **WebM animation recording**.
+- Vercel Serverless Functions do not support this MP4 rendering pipeline. Server-side MP4 exports return a clear unavailable message; use browser WebM export or **Interactive Film (ZIP)** instead.
 
 ## Steps to Deploy
 1. Import this repository in Vercel.

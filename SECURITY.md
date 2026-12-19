@@ -1,7 +1,7 @@
 # Security Model & Controls
 
 ## Secret Management
-- All private keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `NVIDIA_API_KEY`, `HF_TOKEN`, `COHERE_API_KEY`, `YOUTUBE_API_KEY`, `ELEVENLABS_API_KEY`, `DEEPGRAM_API_KEY`, `RESEND_API_KEY`, `SENTRY_DSN`, `SUPABASE_SERVICE_ROLE_KEY`, `RENDER_WORKER_TOKEN`) are read exclusively on the server (`server/` and `api/index.ts`).
+- All private keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`, `NVIDIA_API_KEY`, `HF_TOKEN`, `COHERE_API_KEY`, `YOUTUBE_API_KEY`, `ELEVENLABS_API_KEY`, `DEEPGRAM_API_KEY`, `RESEND_API_KEY`, `SENTRY_DSN`, `SUPABASE_SERVICE_ROLE_KEY`) are read exclusively on the server (`server/` and `api/index.ts`).
 - `VITE_*` client bundle variables are unused for secrets. `/api/status` exposes only boolean readiness flags (`true`/`false`), never secret values or prefixes.
 - `.env` and `.env*.local` are gitignored; `.env.example` contains variable names only.
 - Sentry error reporting (`server/sentry.ts`) scrubs bearer tokens, API keys, and DSN substrings before sending diagnostic envelopes.
