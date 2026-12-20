@@ -18,6 +18,7 @@ import {
   MessageSquareText,
   Network,
   PhoneCall,
+  Send,
   Search,
   Sparkles,
   UploadCloud,
@@ -27,8 +28,10 @@ import {
 import { api, apiBlob } from '../api';
 import type {
   BlurtingEvaluation,
+  ExplorerScene,
   Material,
   OpenAlexPaper,
+  SimulationSpec,
   SmartNotes,
   StudentQuiz,
   YoutubeVideo,
@@ -58,8 +61,46 @@ interface Props {
   onNotice: (msg: string) => void;
 }
 
+interface OrchestrationResult {
+  intent: { intent: string; topic: string | null; requiresClarification: boolean };
+  action: string | null;
+  status: 'complete' | 'clarification' | 'unavailable';
+  message: string;
+  provider?: string;
+  recentTurns?: Array<{ role: 'student' | 'studystein'; text: string }>;
+  output?: {
+    text?: string;
+    notes?: SmartNotes;
+    quizId?: string;
+    quiz?: StudentQuiz;
+    title?: string;
+    svg?: string;
+    projectId?: string;
+    slideCount?: number;
+    narrated?: boolean;
+    exports?: Array<{ id?: string; format: string; fileName?: string; status: string; downloadUrl?: string; error?: string }>;
+    plan?: { summary: string; limitationsNote: string; scenes: Array<{ title: string; narration: string; visualCaption: string }> };
+    visualization?: { problemRestatement: string; hints: string[]; clarificationQuestions: string[] };
+    simulation?: SimulationSpec;
+    scene?: ExplorerScene;
+  };
+}
+
 export function StudentWorkspace({ onError, onNotice }: Props) {
   const [tab, setTab] = useState<StudentTab>('notes');
+  const [simulationSpec, setSimulationSpec] = useState<SimulationSpec | null>(null);
+  const [explorerScene, setExplorerScene] = useState<ExplorerScene | null>(null);
+  const [orchestrationSessionId] = useState(() => {
+    const key = 'studystein:learning-session-id';
+    const saved = window.sessionStorage.getItem(key);
+    if (saved) return saved;
+    const id = window.crypto.randomUUID();
+    window.sessionStorage.setItem(key, id);
+    return id;
+  });
+  const [orchestrationPrompt, setOrchestrationPrompt] = useState('');
+  const [orchestrationBusy, setOrchestrationBusy] = useState(false);
+  const [orchestrationResult, setOrchestrationResult] = useState<OrchestrationResult | null>(null);
   const [topic, setTopic] = useState('');
   const [subject, setSubject] = useState('Science');
   const [grade, setGrade] = useState('9');
@@ -141,6 +182,80 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
     ].filter(Boolean);
     return parts.join('\n\n').slice(0, 28000);
   }, [pastedText, materials, notes]);
+
+  const orchestrationSourceText = useMemo(() => [
+    pastedText.trim(),
+    ...materials.map(material => material.text || material.extracted_text || ''),
+    notes ? `[Current study notes]\n${notes.conciseSummary}\n${notes.detailedNotes}` : '',
+  ].filter(Boolean).join('\n\n').slice(0, 28000), [pastedText, materials, notes]);
+
+  const submitOrchestrationRequest = async () => {
+    const message = orchestrationPrompt.trim();
+    if (message.length < 2) return;
+    setOrchestrationBusy(true);
+    setOrchestrationResult(null);
+    onError('');
+    try {
+      const result = await api<OrchestrationResult>('/api/orchestrate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: orchestrationSessionId,
+          message,
+          topic: topic.trim() || undefined,
+          subject,
+          grade,
+          currentModule: tab,
+          sourceText: orchestrationSourceText,
+        }),
+      });
+      setOrchestrationResult(result);
+      setOrchestrationPrompt('');
+      if (result.intent.topic && !topic.trim()) setTopic(result.intent.topic);
+      if (result.output?.notes) {
+        setNotes(result.output.notes);
+        setNotesProvider(result.provider || '');
+      }
+      if (result.output?.quiz && result.output.quizId) {
+        setQuiz(result.output.quiz);
+        setQuizId(result.output.quizId);
+        setQuizAnswers({});
+        setGradeResult(null);
+      }
+      if (result.output?.simulation) setSimulationSpec(result.output.simulation);
+      if (result.output?.scene) setExplorerScene(result.output.scene);
+      const destination: Partial<Record<string, StudentTab>> = {
+        notes: 'notes',
+        quiz: 'quiz',
+        animations: 'animations',
+        problem: 'problem',
+        physics: 'physics',
+        anatomy: 'anatomy',
+        call: 'call',
+        discovery: 'discovery',
+        blurting: 'blurting',
+      };
+      if (result.action && destination[result.action]) setTab(destination[result.action]!);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'StudyStein could not interpret that request.');
+    } finally {
+      setOrchestrationBusy(false);
+    }
+  };
+
+  const downloadOrchestrationExport = async (downloadUrl: string, fileName: string) => {
+    try {
+      const blob = await apiBlob(downloadUrl);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'The generated file could not be downloaded.');
+    }
+  };
 
   const handleUpload = async (ev: ChangeEvent<HTMLInputElement>) => {
     const files = ev.target.files;
@@ -358,7 +473,7 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
     { id: 'notes', label: 'Smart & Series Notes', icon: BookOpen },
     { id: 'mindmap', label: 'Mind Map', icon: Network },
     { id: 'animations', label: 'Animations', icon: Film },
-    { id: 'anatomy', label: '3D Anatomy', icon: HeartPulse },
+    { id: 'anatomy', label: '3D Explorer', icon: HeartPulse },
     { id: 'physics', label: 'Physics Sim', icon: Atom },
     { id: 'problem', label: 'Problem Visualizer', icon: Sparkles },
     { id: 'discovery', label: 'Videos & Research', icon: Youtube },
@@ -375,7 +490,7 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
           <div className="eyebrow"><Sparkles size={14} /> STUDENT LEARNING STUDIO</div>
           <h1>Master any chapter <span>from memory to mastery.</span></h1>
           <p>
-            Choose First-time Learning or Exam Revision, focus on full chapters or specific headings, inspect 3D anatomy & physics models, test active recall with Blurting, and verify understanding.
+            Choose First-time Learning or Exam Revision, focus on full chapters or specific headings, generate 3D object breakdowns and physics simulations, test active recall with Blurting, and verify understanding.
           </p>
         </div>
         <div className="welcome-badge">
@@ -510,6 +625,95 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
             placeholder="Paste textbook paragraphs or class notes here…"
           />
         </details>
+      </section>
+
+      <section className="panel studio-card" aria-label="Natural-language StudyStein assistant">
+        <div className="panel-heading compact-inline">
+          <div className="step-number"><MessageSquareText size={15} /></div>
+          <div>
+            <h2>Ask StudyStein to do something</h2>
+            <p>Use the current topic, grade, uploaded material, and recent requests. For example: “Explain this simply”, “Make a quiz”, or “Create a PowerPoint”.</p>
+          </div>
+        </div>
+        <div className="call-input-row">
+          <textarea
+            className="prompt-box"
+            rows={2}
+            value={orchestrationPrompt}
+            onChange={event => setOrchestrationPrompt(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault();
+                void submitOrchestrationRequest();
+              }
+            }}
+            placeholder="What would you like to learn or create?"
+            aria-label="Natural-language request"
+          />
+          <button type="button" className="primary-btn" onClick={() => void submitOrchestrationRequest()} disabled={orchestrationBusy || orchestrationPrompt.trim().length < 2}>
+            {orchestrationBusy ? <><LoaderCircle size={14} className="spin" /> Working…</> : <><Send size={14} /> Ask</>}
+          </button>
+        </div>
+        {orchestrationBusy && <p className="muted-copy">Interpreting your request with the current learning context…</p>}
+        {orchestrationResult && (
+          <div className={`orchestration-result ${orchestrationResult.status}`}>
+            <div className="lesson-meta">
+              <span>{orchestrationResult.intent.intent.replaceAll('_', ' ')}</span>
+              {orchestrationResult.provider && <span>Generated via {orchestrationResult.provider}</span>}
+              <span>{orchestrationResult.status}</span>
+            </div>
+            <p>{orchestrationResult.message}</p>
+            {orchestrationResult.recentTurns && orchestrationResult.recentTurns.length > 1 && (
+              <div className="call-transcript">
+                {orchestrationResult.recentTurns.slice(-6).map((turn, index) => (
+                  <div key={`${turn.role}-${index}`} className={`transcript-bubble ${turn.role === 'student' ? 'student' : 'tutor'}`}>
+                    <b>{turn.role === 'student' ? 'You' : 'StudyStein'}</b>
+                    <p>{turn.text}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+            {orchestrationResult.output?.text && <p>{orchestrationResult.output.text}</p>}
+            {orchestrationResult.output?.visualization && (
+              <div>
+                <b>{orchestrationResult.output.visualization.problemRestatement}</b>
+                <ol>{orchestrationResult.output.visualization.hints.map((hint, index) => <li key={index}>{hint}</li>)}</ol>
+                {orchestrationResult.output.visualization.clarificationQuestions.length > 0 && (
+                  <p>{orchestrationResult.output.visualization.clarificationQuestions.join(' ')}</p>
+                )}
+              </div>
+            )}
+            {orchestrationResult.output?.plan && (
+              <div>
+                <b>{orchestrationResult.output.title}</b>
+                <p>{orchestrationResult.output.plan.summary}</p>
+                <small>{orchestrationResult.output.plan.limitationsNote}</small>
+                <ol>
+                  {orchestrationResult.output.plan.scenes.map((scene, index) => (
+                    <li key={index}><b>{scene.title}</b> — {scene.narration || scene.visualCaption}</li>
+                  ))}
+                </ol>
+              </div>
+            )}
+            {orchestrationResult.output?.svg && (
+              <img
+                className="orchestration-diagram"
+                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(orchestrationResult.output.svg)}`}
+                alt={`AI-generated educational diagram: ${orchestrationResult.output.title || topic}`}
+              />
+            )}
+            {orchestrationResult.output?.exports?.map(file => file.id && file.downloadUrl && file.status === 'complete' ? (
+              <button
+                key={file.id}
+                type="button"
+                className="secondary-btn"
+                onClick={() => void downloadOrchestrationExport(file.downloadUrl!, file.fileName || `${orchestrationResult.output?.title || 'studystein'}.${file.format}`)}
+              >
+                <ArrowDownToLine size={14} /> Download {file.format.toUpperCase()}
+              </button>
+            ) : null)}
+          </div>
+        )}
       </section>
 
       {/* Studio Sub-tabs */}
@@ -673,8 +877,25 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
         />
       )}
 
-      {tab === 'anatomy' && <AnatomyStudio />}
-      {tab === 'physics' && <PhysicsStudio />}
+      {tab === 'anatomy' && (
+        <AnatomyStudio
+          scene={explorerScene}
+          onSceneChange={setExplorerScene}
+          topic={topic}
+          grade={grade}
+          context={orchestrationSourceText}
+        />
+      )}
+      {tab === 'physics' && (
+        <PhysicsStudio
+          spec={simulationSpec}
+          onSpecChange={setSimulationSpec}
+          topic={topic}
+          subject={subject}
+          grade={grade}
+          context={orchestrationSourceText}
+        />
+      )}
       {tab === 'problem' && (
         <ProblemVisualizer
           topic={topic}

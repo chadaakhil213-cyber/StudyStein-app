@@ -7,11 +7,9 @@ interface Props {
   grade?: string;
 }
 
-const DIAGRAM_TYPES = ['Process Cycle', 'Comparison Matrix', 'Layered Structure', 'Timeline', 'Cause & Effect'];
-
 export function DiagramStudio({ defaultTopic = '', grade = '9' }: Props) {
   const [topic, setTopic] = useState(defaultTopic);
-  const [diagramType, setDiagramType] = useState(DIAGRAM_TYPES[0]);
+  const [diagramType, setDiagramType] = useState('');
   const [result, setResult] = useState<{ title: string; svg: string; provider: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -32,7 +30,7 @@ export function DiagramStudio({ defaultTopic = '', grade = '9' }: Props) {
       const res = await api<{ title: string; svg: string; provider: string }>('/api/diagrams/generate', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ topic: topic.trim(), diagramType, grade }),
+        body: JSON.stringify({ topic: topic.trim(), diagramType: diagramType.trim() || 'Concept diagram', grade }),
       });
       setResult(res);
     } catch (e) {
@@ -99,11 +97,15 @@ export function DiagramStudio({ defaultTopic = '', grade = '9' }: Props) {
             placeholder="e.g. Water cycle, Nitrogen fixation, Neural reflex arc"
           />
         </div>
-        <div>
-          <label className="field-label" htmlFor="diag-type">LAYOUT TYPE</label>
-          <select id="diag-type" className="studio-select" value={diagramType} onChange={e => setDiagramType(e.target.value)}>
-            {DIAGRAM_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
-          </select>
+        <div className="studio-grow">
+          <label className="field-label" htmlFor="diag-type">DIAGRAM FOCUS (OPTIONAL)</label>
+          <input
+            id="diag-type"
+            className="studio-input"
+            value={diagramType}
+            onChange={e => setDiagramType(e.target.value)}
+            placeholder="Describe a comparison, sequence, cause, or concept relationship"
+          />
         </div>
         <button type="button" className="primary-btn" onClick={() => void generate()} disabled={busy || topic.trim().length < 2}>
           {busy ? <><LoaderCircle size={15} className="spin" /> Generating…</> : <><Sparkles size={15} /> Create Diagram</>}

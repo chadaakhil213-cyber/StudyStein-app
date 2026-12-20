@@ -187,3 +187,121 @@ export const AnimationPlanSchema = z.object({
   })).min(2).max(8),
 });
 export type AnimationPlan = z.infer<typeof AnimationPlanSchema>;
+
+const SimulationCommonSchema = z.object({
+  title: z.string().trim().min(2).max(140),
+  topic: z.string().trim().min(2).max(180),
+  subject: z.string().trim().min(2).max(80),
+  grade: z.string().trim().min(1).max(40),
+  explanation: z.string().trim().min(20).max(1200),
+  limitationsNote: z.string().trim().min(10).max(400),
+});
+
+export const SimulationSpecSchema = z.discriminatedUnion('model', [
+  SimulationCommonSchema.extend({
+    model: z.literal('pendulum'),
+    parameters: z.object({
+      initialAngleDeg: z.number().min(5).max(45),
+      lengthM: z.number().min(0.3).max(3),
+      gravityMps2: z.number().min(1).max(20),
+    }).strict(),
+  }).strict(),
+  SimulationCommonSchema.extend({
+    model: z.literal('projectile'),
+    parameters: z.object({
+      initialSpeedMps: z.number().min(1).max(40),
+      launchAngleDeg: z.number().min(5).max(85),
+      gravityMps2: z.number().min(1).max(20),
+    }).strict(),
+  }).strict(),
+  SimulationCommonSchema.extend({
+    model: z.literal('wave'),
+    parameters: z.object({
+      amplitudeM: z.number().min(0.1).max(2),
+      frequencyHz: z.number().min(0.2).max(4),
+      wavelengthM: z.number().min(0.5).max(8),
+    }).strict(),
+  }).strict(),
+  SimulationCommonSchema.extend({
+    model: z.literal('force'),
+    parameters: z.object({
+      massKg: z.number().min(0.1).max(100),
+      forceN: z.number().min(-100).max(100),
+      initialVelocityMps: z.number().min(-10).max(10),
+    }).strict(),
+  }).strict(),
+  SimulationCommonSchema.extend({
+    model: z.literal('circuit'),
+    parameters: z.object({
+      voltageV: z.number().min(0.1).max(24),
+      resistanceOhm: z.number().min(0.1).max(1000),
+    }).strict(),
+  }).strict(),
+]);
+export type SimulationSpec = z.infer<typeof SimulationSpecSchema>;
+
+export const GeneratedSimulationSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('ready'), simulation: SimulationSpecSchema }).strict(),
+  z.object({ status: z.literal('clarification'), question: z.string().trim().min(5).max(240) }).strict(),
+]);
+export type GeneratedSimulation = z.infer<typeof GeneratedSimulationSchema>;
+
+export const ExplorerSceneSchema = z.object({
+  title: z.string().trim().min(2).max(140),
+  topic: z.string().trim().min(2).max(180),
+  components: z.array(z.object({
+    id: z.string().trim().min(1).max(40).regex(/^[a-zA-Z0-9_-]+$/),
+    name: z.string().trim().min(1).max(100),
+    function: z.string().trim().min(8).max(300),
+    parentId: z.string().trim().max(40).optional(),
+    geometry: z.enum(['box', 'sphere', 'cylinder', 'cone', 'torus']),
+    position: z.tuple([z.number().min(-3).max(3), z.number().min(-3).max(3), z.number().min(-3).max(3)]),
+    dimensions: z.tuple([z.number().min(0.1).max(2), z.number().min(0.1).max(2), z.number().min(0.1).max(2)]),
+    explodeDirection: z.tuple([z.number().min(-1).max(1), z.number().min(-1).max(1), z.number().min(-1).max(1)]),
+    color: z.enum(['navy', 'blue', 'indigo', 'gold', 'red', 'green', 'slate']),
+  }).strict()).min(2).max(12),
+  accuracyNote: z.string().trim().min(10).max(300),
+}).strict().superRefine((scene, ctx) => {
+  const ids = new Set(scene.components.map(component => component.id));
+  if (ids.size !== scene.components.length) {
+    ctx.addIssue({ code: 'custom', path: ['components'], message: 'Component IDs must be unique.' });
+  }
+  scene.components.forEach((component, index) => {
+    if (component.parentId && (!ids.has(component.parentId) || component.parentId === component.id)) {
+      ctx.addIssue({ code: 'custom', path: ['components', index, 'parentId'], message: 'Parent component must reference a different component in the scene.' });
+    }
+  });
+});
+export type ExplorerScene = z.infer<typeof ExplorerSceneSchema>;
+
+export const GeneratedExplorerSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('ready'), scene: ExplorerSceneSchema }).strict(),
+  z.object({ status: z.literal('clarification'), question: z.string().trim().min(5).max(240) }).strict(),
+]);
+export type GeneratedExplorer = z.infer<typeof GeneratedExplorerSchema>;
+
+export const DiagramVisualSchema = z.object({
+  title: z.string().trim().min(2).max(140),
+  subtitle: z.string().trim().min(2).max(160),
+  nodes: z.array(z.object({
+    id: z.string().trim().min(1).max(40).regex(/^[a-zA-Z0-9_-]+$/),
+    label: z.string().trim().min(1).max(80),
+    detail: z.string().trim().min(1).max(240),
+    color: z.enum(['navy', 'blue', 'indigo', 'gold']),
+  }).strict()).min(2).max(7),
+  connections: z.array(z.object({
+    from: z.string().trim().min(1).max(40),
+    to: z.string().trim().min(1).max(40),
+    label: z.string().trim().max(80).optional(),
+  }).strict()).max(10),
+}).strict().superRefine((diagram, ctx) => {
+  const ids = new Set(diagram.nodes.map(node => node.id));
+  if (ids.size !== diagram.nodes.length) {
+    ctx.addIssue({ code: 'custom', path: ['nodes'], message: 'Diagram node IDs must be unique.' });
+  }
+  diagram.connections.forEach((connection, index) => {
+    if (!ids.has(connection.from) || !ids.has(connection.to)) {
+      ctx.addIssue({ code: 'custom', path: ['connections', index], message: 'Diagram connections must reference existing node IDs.' });
+    }
+  });
+});

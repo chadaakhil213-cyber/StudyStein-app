@@ -34,12 +34,15 @@ import {
   answerQuestion,
   evaluateBlurting,
   generateAnimationPlan,
+  generateExplorerScene,
   generateDiagramVisual,
   generateLesson,
   generateProblemVisualization,
+  generateSimulationSpec,
   generateSmartNotes,
   generateStudentQuiz,
   generateTeacherAssessment,
+  interpretOrchestrationIntent,
   providerStatus,
 } from './ai.js';
 import { extractHeadings, extractMaterial } from './extract.js';
@@ -66,7 +69,28 @@ import {
   resolveAuthContext,
   supabaseStatus,
   uploadToSupabaseStorage,
+  supabaseCreateProject,
+  supabaseUpdateProject,
+  supabaseGetProject,
+  supabaseListProjects,
+  supabaseCreateMaterial,
+  supabaseListMaterials,
+  supabaseGetMaterials,
+  supabaseDeleteMaterial,
+  supabaseListExports,
+  supabaseCreateExport,
+  supabaseUpdateExport,
+  supabaseGetExport,
+  supabaseUpdateMaterialStorage,
 } from './supabase.js';
+import {
+  LearningMemorySchema,
+  OrchestrationRequestSchema,
+  appendTutorTurn,
+  createLearningMemory,
+  orchestrationCapabilities,
+  updateLearningMemory,
+} from './orchestration.js';
 import {
   LessonSchema,
   outputFormats,
@@ -162,6 +186,8 @@ const createSchema = z.object({
 });
 
 const cache = new Map<string, { expires: number; value: unknown }>();
+const localLearningSessions = new Map<string, { memory: ReturnType<typeof LearningMemorySchema.parse>; expiresAt: number }>();
+let lastLearningSessionCleanup = 0;
 const formatMime: Record<string, string> = {
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'animated-pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
@@ -206,7 +232,10 @@ function rowsExports(id?: string, ownerId?: string) {
   }));
 }
 
-function assertProjectOwnership(projectId: string, ownerId?: string): boolean {
+async function assertProjectOwnership(projectId: string, ownerId?: string): Promise<boolean> {
+  if (ownerId) {
+    return Boolean(await supabaseGetProject(projectId, ownerId));
+  }
   const row = getProjectRow(projectId);
   if (!row) return false;
   if (!row.owner_id && !ownerId) return true;
@@ -218,20 +247,39 @@ async function createExports(projectId: string, lesson: ReturnType<typeof Lesson
   for (const format of formats) {
     try {
       const file = await writeExport(format, lesson, projectId);
+      let storagePath = '';
+      if (ownerId) {
+        await supabaseCreateExport({
+          id: file.id,
+          projectId,
+          ownerId,
+          format,
+          fileName: file.fileName,
+          filePath: file.path,
+          storagePath: '',
+        });
+      }
       const sb = supabaseStatus();
       if (sb.storageEnabled) {
         try {
           const bytes = await fs.promises.readFile(file.path);
-          const storagePath = await uploadToSupabaseStorage(
+          storagePath = await uploadToSupabaseStorage(
             'studystein-exports',
             `${ownerId || 'local'}/${file.id}-${file.fileName}`,
             bytes,
             formatMime[format] || 'application/octet-stream',
-          );
+          ) || '';
           if (storagePath) setExportStoragePath(file.id, ownerId, storagePath);
         } catch {
           // Local/tmp download remains available if remote bucket isn't provisioned yet.
         }
+      }
+      if (ownerId) {
+        await supabaseUpdateExport(file.id, ownerId, {
+          status: 'complete',
+          byteSize: file.bytes,
+          storagePath: storagePath || undefined,
+        });
       }
       rows.push({
         id: file.id,
@@ -246,6 +294,92 @@ async function createExports(projectId: string, lesson: ReturnType<typeof Lesson
     }
   }
   return rows;
+}
+
+async function loadLearningMemory(sessionId: string, userId?: string) {
+  const admin = userId ? getSupabaseAdmin() : null;
+  if (userId && admin) {
+    if (Date.now() - lastLearningSessionCleanup > 60 * 60_000) {
+      const { error: cleanupError } = await admin.from('learning_sessions').delete().lte('expires_at', new Date().toISOString());
+      if (cleanupError) throw new Error('Could not apply learning-session retention limits.');
+      lastLearningSessionCleanup = Date.now();
+    }
+    const { data, error } = await admin.from('learning_sessions')
+      .select('memory_json,expires_at')
+      .eq('user_id', userId)
+      .eq('session_id', sessionId)
+      .maybeSingle();
+    if (error) throw new Error('Could not load this learning session from secure storage.');
+    if (!data || new Date(data.expires_at).getTime() <= Date.now()) {
+      if (data) {
+        await admin.from('learning_sessions').delete().eq('user_id', userId).eq('session_id', sessionId);
+      }
+      return createLearningMemory();
+    }
+    return LearningMemorySchema.parse(data.memory_json);
+  }
+  if (userId && (isVercel || process.env.NODE_ENV === 'production')) {
+    throw new Error('Persistent learning sessions require Supabase server credentials.');
+  }
+  const now = Date.now();
+  for (const [key, value] of localLearningSessions) {
+    if (value.expiresAt <= now) localLearningSessions.delete(key);
+  }
+  const entry = localLearningSessions.get(`${userId || 'anonymous'}:${sessionId}`);
+  return entry ? LearningMemorySchema.parse(entry.memory) : createLearningMemory();
+}
+
+async function saveLearningMemory(sessionId: string, userId: string | undefined, memory: ReturnType<typeof LearningMemorySchema.parse>) {
+  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60_000).toISOString();
+  const admin = userId ? getSupabaseAdmin() : null;
+  if (userId && admin) {
+    const { error } = await admin.from('learning_sessions').upsert({
+      user_id: userId,
+      session_id: sessionId,
+      memory_json: memory,
+      updated_at: new Date().toISOString(),
+      expires_at: expiresAt,
+    }, { onConflict: 'user_id,session_id' });
+    if (error) throw new Error('The learning session was not saved to secure storage.');
+    return;
+  }
+  if (userId && (isVercel || process.env.NODE_ENV === 'production')) {
+    throw new Error('Persistent learning sessions require Supabase server credentials.');
+  }
+  localLearningSessions.set(`${userId || 'anonymous'}:${sessionId}`, { memory, expiresAt: Date.parse(expiresAt) });
+}
+
+function availableOrchestrationCapabilities() {
+  const providers = providerStatus();
+  return {
+    text_generation: { ...orchestrationCapabilities.text_generation, providers: orchestrationCapabilities.text_generation.providers.filter(name => providers[name as keyof typeof providers]) },
+    reasoning: { ...orchestrationCapabilities.reasoning, providers: orchestrationCapabilities.reasoning.providers.filter(name => providers[name as keyof typeof providers]) },
+    image_understanding: orchestrationCapabilities.image_understanding,
+    speech_to_text: {
+      ...orchestrationCapabilities.speech_to_text,
+      providers: [
+        ...(providers.deepgram ? ['deepgram'] : []),
+        ...(providers.groq ? ['groq-whisper'] : []),
+        'browser',
+      ],
+    },
+    text_to_speech: {
+      ...orchestrationCapabilities.text_to_speech,
+      providers: [...(providers.elevenlabs ? ['elevenlabs'] : []), 'browser'],
+    },
+    video_rendering: { ...orchestrationCapabilities.video_rendering, providers: isVercel ? [] : ['local-ffmpeg'] },
+    presentation_generation: orchestrationCapabilities.presentation_generation,
+    simulation_generation: {
+      ...orchestrationCapabilities.simulation_generation,
+      providers: Array.from(new Set(['gemini', ...providers.order]))
+        .filter(name => providers[name as keyof typeof providers] === true),
+    },
+    three_d_scene_generation: {
+      ...orchestrationCapabilities.three_d_scene_generation,
+      providers: Array.from(new Set(['gemini', ...providers.order]))
+        .filter(name => providers[name as keyof typeof providers] === true),
+    },
+  };
 }
 
 // Health & status
@@ -274,6 +408,375 @@ app.get('/api/status', (_req, res) => {
       supabase: sb,
     },
   });
+});
+
+app.get('/api/orchestrate/capabilities', (_req, res) => {
+  res.json({ capabilities: availableOrchestrationCapabilities() });
+});
+
+app.post('/api/simulation/spec', generateLimiter, async (req, res) => {
+  const body = z.object({
+    request: z.string().trim().min(3).max(1000),
+    topic: z.string().trim().min(2).max(180),
+    subject: z.string().trim().min(2).max(100).default('Physics'),
+    grade: z.string().trim().max(40).default('9'),
+    context: z.string().max(12000).default(''),
+  }).safeParse(req.body);
+  if (!body.success) return res.status(400).json({ error: 'Describe a physics system and include the study topic.' });
+  try {
+    const result = await generateSimulationSpec(body.data);
+    res.json(result);
+  } catch (error) {
+    void captureServerError(error, { route: '/api/simulation/spec' });
+    const message = errorMessage(error);
+    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: message });
+  }
+});
+
+app.post('/api/explorer/spec', generateLimiter, async (req, res) => {
+  const body = z.object({
+    request: z.string().trim().min(3).max(1000),
+    topic: z.string().trim().min(2).max(180),
+    grade: z.string().trim().max(40).default('9'),
+    context: z.string().max(10000).default(''),
+  }).safeParse(req.body);
+  if (!body.success) return res.status(400).json({ error: 'Describe the object or system you want to explore.' });
+  try {
+    const result = await generateExplorerScene(body.data);
+    res.json(result);
+  } catch (error) {
+    void captureServerError(error, { route: '/api/explorer/spec' });
+    const message = errorMessage(error);
+    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: message });
+  }
+});
+
+app.post('/api/orchestrate', generateLimiter, async (req, res) => {
+  const parsed = OrchestrationRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Provide a session, a short request, and valid learning context.' });
+  }
+  const auth = await resolveAuthContext(req);
+  const input = parsed.data;
+  try {
+    const memory = await loadLearningMemory(input.sessionId, auth?.userId);
+    const interpreted = await interpretOrchestrationIntent({
+      message: input.message,
+      topic: input.topic || memory.topic,
+      subject: input.subject || memory.subject,
+      grade: input.grade || memory.grade,
+      currentModule: input.currentModule || memory.currentModule,
+      sourceText: input.sourceText || '',
+      memorySummary: memory.summary,
+      recentTurns: memory.recentTurns,
+      recentOutputs: memory.generatedOutputs,
+    });
+    const intent = interpreted.intent;
+    const topic = intent.topic || memory.topic || input.topic || '';
+    const subject = intent.subject || memory.subject || input.subject || 'General';
+    const grade = intent.grade || memory.grade || input.grade || '9';
+    const context = [
+      input.sourceText || '',
+      memory.summary,
+      memory.recentTurns.map(turn => `${turn.role}: ${turn.text}`).join('\n'),
+    ].filter(Boolean).join('\n\n').slice(0, 36000);
+
+    let responseMessage = '';
+    let action: string | null = null;
+    let output: unknown;
+    let outputReference: { id: string; kind: string; title: string; projectId?: string } | undefined;
+    let provider = interpreted.provider;
+    let unavailable = false;
+
+    const clarification = intent.requiresClarification
+      ? intent.clarificationQuestion || 'Could you clarify what you want to make or learn?'
+      : '';
+    const needsTopic = !['start_voice_session', 'find_research', 'find_videos'].includes(intent.intent);
+    if (clarification || (needsTopic && !topic)) {
+      responseMessage = clarification || 'What topic should I use?';
+      intent.requiresClarification = true;
+    } else {
+      switch (intent.intent) {
+        case 'explain_concept':
+        case 'ask_doubt':
+        case 'modify_previous_output': {
+          if (intent.intent === 'modify_previous_output') {
+            responseMessage = 'I understand you want to change an earlier result. Tell me what to change (for example, shorter, simpler, or more detailed), and I’ll use the same topic.';
+            intent.requiresClarification = true;
+            break;
+          }
+          const answer = await answerQuestion({
+            question: input.message,
+            topic: topic || 'Current study topic',
+            grade,
+            sourceText: context,
+          });
+          provider = answer.provider;
+          output = { text: answer.text };
+          responseMessage = answer.text;
+          action = 'answer';
+          break;
+        }
+        case 'generate_notes':
+        case 'generate_series_notes':
+        case 'generate_mindmap': {
+          const result = await generateSmartNotes({
+            topic,
+            subject,
+            grade,
+            studyMode: 'first_time',
+            sourceText: context,
+          });
+          provider = result.provider;
+          output = { notes: result.notes };
+          responseMessage = `Study notes and a connected mind map for ${topic} are ready.`;
+          action = 'notes';
+          outputReference = { id: randomUUID(), kind: 'notes', title: result.notes.title };
+          break;
+        }
+        case 'generate_quiz': {
+          const result = await generateStudentQuiz({
+            topic,
+            grade,
+            studyMode: 'first_time',
+            sourceText: context,
+          });
+          const quizId = randomUUID();
+          const admin = auth?.userId ? getSupabaseAdmin() : null;
+          if (auth?.userId && !admin && (isVercel || process.env.NODE_ENV === 'production')) {
+            throw new Error('Persistent quiz sessions require Supabase server credentials.');
+          }
+          if (admin && auth?.userId) {
+            const { error } = await admin.from('student_quiz_sessions').insert({
+              id: quizId,
+              user_id: auth.userId,
+              topic,
+              study_mode: result.quiz.studyMode,
+              derived_difficulty: result.quiz.derivedDifficulty,
+              quiz_json: result.quiz,
+            });
+            if (error) throw new Error('The quiz was generated but could not be saved for secure grading.');
+          } else {
+            createStudentQuizSession({
+              id: quizId,
+              userId: auth?.userId,
+              topic,
+              studyMode: result.quiz.studyMode,
+              derivedDifficulty: result.quiz.derivedDifficulty,
+              quizJson: JSON.stringify(result.quiz),
+              createdAt: nowIso(),
+            });
+          }
+          provider = result.provider;
+          output = {
+            quizId,
+            quiz: {
+              ...result.quiz,
+              questions: result.quiz.questions.map(({ answerIndex: _answerIndex, answerText: _answerText, explanation: _explanation, ...question }) => question),
+            },
+          };
+          responseMessage = `A topic-based knowledge quiz for ${topic} is ready.`;
+          action = 'quiz';
+          outputReference = { id: quizId, kind: 'quiz', title: result.quiz.title };
+          break;
+        }
+        case 'generate_animation': {
+          const result = await generateAnimationPlan({ topic, subject, grade, sourceText: context });
+          provider = result.provider;
+          output = { plan: result.plan };
+          responseMessage = `An AI-generated animation plan for ${topic} is ready. This is a scene plan, not a rendered video.`;
+          action = 'animations';
+          outputReference = { id: randomUUID(), kind: 'animation-plan', title: result.plan.title };
+          break;
+        }
+        case 'generate_diagram': {
+          const result = await generateDiagramVisual({ topic, diagramType: intent.parameters.detail || 'Concept diagram', grade });
+          provider = result.provider;
+          output = { title: result.title, svg: result.svg };
+          responseMessage = `A labelled educational diagram for ${topic} is ready.`;
+          action = 'diagram';
+          outputReference = { id: randomUUID(), kind: 'diagram', title: result.title };
+          break;
+        }
+        case 'visualize_problem': {
+          const problemText = input.message.length >= 10 ? input.message : memory.recentQuestions.at(-1) || '';
+          if (problemText.length < 10) {
+            responseMessage = 'Please send the complete question or problem statement so I can preserve its values, signs, and units.';
+            intent.requiresClarification = true;
+            break;
+          }
+          const result = await generateProblemVisualization({ problemText, subject, grade, context });
+          provider = result.provider;
+          output = { visualization: result.visualization };
+          responseMessage = 'The problem has been mapped into givens, relationships, and progressive hints. No final answer is revealed.';
+          action = 'problem';
+          outputReference = { id: randomUUID(), kind: 'problem-visualization', title: topic };
+          break;
+        }
+        case 'generate_presentation':
+        case 'export_presentation': {
+          const lessonResult = await generateLesson({
+            topic,
+            subject,
+            grade,
+            prompt: `Create an editable educational PowerPoint for ${topic}. Keep the slides clear and age-appropriate.${intent.parameters.slideCount ? ` Create exactly ${intent.parameters.slideCount} slides.` : ''} Student request: ${input.message}`,
+            sourceText: context,
+            slideCount: intent.parameters.slideCount,
+          });
+          const projectId = createDraftProject(lessonResult.lesson.title, auth?.userId, 'student');
+          db.prepare('UPDATE projects SET title=?,subject=?,grade=?,prompt=?,lesson_json=?,status=?,updated_at=? WHERE id=?').run(
+            lessonResult.lesson.title,
+            subject,
+            grade,
+            input.message,
+            JSON.stringify(lessonResult.lesson),
+            'ready',
+            nowIso(),
+            projectId,
+          );
+          const files = await createExports(projectId, lessonResult.lesson, ['pptx'], auth?.userId);
+          const pptx = files.find(file => file.format === 'pptx' && file.status === 'complete');
+          if (!pptx?.id) throw new Error(files.find(file => file.format === 'pptx')?.error || 'PowerPoint export did not complete.');
+          provider = lessonResult.provider;
+          output = {
+            projectId,
+            title: lessonResult.lesson.title,
+            slideCount: lessonResult.lesson.slides.length,
+            exports: files,
+          };
+          responseMessage = `Editable PowerPoint generated for ${topic} with ${lessonResult.lesson.slides.length} slides.`;
+          action = 'presentation';
+          outputReference = { id: pptx.id, kind: 'presentation', title: lessonResult.lesson.title, projectId };
+          break;
+        }
+        case 'generate_short_film': {
+          if (isVercel) {
+            unavailable = true;
+            responseMessage = 'Video rendering is unavailable in this Vercel serverless deployment. The local FFmpeg exporter creates scene-based MP4s, but narrated film production is not implemented yet.';
+            break;
+          }
+          if (intent.parameters.durationMinutes) {
+            unavailable = true;
+            responseMessage = `The current local exporter creates a roughly 15-second silent scene clip, not the requested ${intent.parameters.durationMinutes}-minute narrated film. I will not substitute a shorter silent clip for that request.`;
+            break;
+          }
+          const lessonResult = await generateLesson({
+            topic,
+            subject,
+            grade,
+            prompt: `Create a short, educational scene-based film plan about ${topic}. Keep each scene factual and age-appropriate. Student request: ${input.message}`,
+            sourceText: context,
+          });
+          const projectId = createDraftProject(lessonResult.lesson.title, auth?.userId, 'student');
+          db.prepare('UPDATE projects SET title=?,subject=?,grade=?,prompt=?,lesson_json=?,status=?,updated_at=? WHERE id=?').run(
+            lessonResult.lesson.title,
+            subject,
+            grade,
+            input.message,
+            JSON.stringify(lessonResult.lesson),
+            'ready',
+            nowIso(),
+            projectId,
+          );
+          const files = await createExports(projectId, lessonResult.lesson, ['mp4'], auth?.userId);
+          const mp4 = files.find(file => file.format === 'mp4' && file.status === 'complete');
+          if (!mp4?.id) throw new Error(files.find(file => file.format === 'mp4')?.error || 'MP4 export did not complete.');
+          provider = lessonResult.provider;
+          output = { projectId, title: lessonResult.lesson.title, narrated: false, exports: files };
+          responseMessage = `A scene-based MP4 for ${topic} is ready. It has captions and transitions but no narration audio.`;
+          action = 'film';
+          outputReference = { id: mp4.id, kind: 'scene-film', title: lessonResult.lesson.title, projectId };
+          break;
+        }
+        case 'start_voice_session': {
+          const voice = await getVoiceCapabilities();
+          output = { voice };
+          responseMessage = 'Voice tutoring is ready. Choose “Ask by Microphone” to grant microphone access; recording starts only after that explicit action. This is turn-based recording/transcription, not a live streaming call.';
+          action = 'call';
+          break;
+        }
+        case 'find_research': {
+          const result = await searchOpenAlex(topic || input.message);
+          output = result;
+          responseMessage = `Found ${result.papers.length} research results from OpenAlex.`;
+          action = 'discovery';
+          break;
+        }
+        case 'find_videos': {
+          const result = await searchYoutubeVideos(topic || input.message);
+          output = result;
+          responseMessage = `Found ${result.videos.length} YouTube results.`;
+          action = 'discovery';
+          break;
+        }
+        case 'evaluate_blurting':
+          responseMessage = 'Blurting evaluation needs your recall text. Write what you remember in the Blurting panel, and I can assess it against your study material.';
+          action = 'blurting';
+          break;
+        case 'export_document':
+          responseMessage = 'Choose PDF or DOCX in Smart Notes to export the current structured notes. I have kept the same topic and session context.';
+          action = 'notes';
+          break;
+        case 'generate_simulation':
+        {
+          const result = await generateSimulationSpec({
+            request: input.message,
+            topic,
+            subject,
+            grade,
+            context,
+          });
+          provider = result.provider;
+          if (result.result.status === 'clarification') {
+            responseMessage = result.result.question;
+            intent.requiresClarification = true;
+          } else {
+            output = { simulation: result.result.simulation };
+            responseMessage = `A validated ${result.result.simulation.model} simulation for ${topic} is ready. Its equations are solved by StudyStein's fixed, allow-listed renderer.`;
+            action = 'physics';
+            outputReference = { id: randomUUID(), kind: 'simulation', title: result.result.simulation.title };
+          }
+          break;
+        }
+        case 'generate_3d_experience':
+        {
+          const result = await generateExplorerScene({ request: input.message, topic, grade, context });
+          provider = result.provider;
+          if (result.result.status === 'clarification') {
+            responseMessage = result.result.question;
+            intent.requiresClarification = true;
+          } else {
+            output = { scene: result.result.scene };
+            responseMessage = `A schematic, selectable 3D breakdown of ${topic} is ready. It is illustrative, not verified product-specific engineering data.`;
+            action = 'anatomy';
+            outputReference = { id: randomUUID(), kind: '3d-scene', title: result.result.scene.title };
+          }
+          break;
+        }
+      }
+    }
+
+    let updatedMemory = updateLearningMemory(memory, input, intent, outputReference);
+    updatedMemory = appendTutorTurn(updatedMemory, responseMessage);
+    await saveLearningMemory(input.sessionId, auth?.userId, updatedMemory);
+    res.json({
+      sessionId: input.sessionId,
+      intent,
+      action,
+      status: unavailable ? 'unavailable' : intent.requiresClarification ? 'clarification' : 'complete',
+      message: responseMessage,
+      intentProvider: interpreted.provider,
+      provider: provider === interpreted.provider ? undefined : provider,
+      output,
+      generatedOutputs: updatedMemory.generatedOutputs,
+      recentTurns: updatedMemory.recentTurns,
+      capabilities: availableOrchestrationCapabilities(),
+    });
+  } catch (error) {
+    void captureServerError(error, { route: '/api/orchestrate' });
+    const message = errorMessage(error);
+    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: message });
+  }
 });
 
 // Authentication (Supabase Auth when configured; honest local-mode status otherwise)
@@ -384,6 +887,9 @@ app.use('/api/tutor', requireAnyUser);
 app.use('/api/voice', requireAnyUser);
 app.use('/api/youtube', requireAnyUser);
 app.use('/api/openalex', requireAnyUser);
+app.use('/api/orchestrate', requireAnyUser);
+app.use('/api/simulation', requireAnyUser);
+app.use('/api/explorer', requireAnyUser);
 app.use('/api/projects', requireAnyUser);
 app.use('/api/exports', requireAnyUser);
 app.use('/api/generate', requireTeacher);
@@ -397,7 +903,7 @@ app.post('/api/materials/upload', upload.array('files', 10), async (req, res) =>
   if (!files.length) return res.status(400).json({ error: 'Choose at least one supported file.' });
 
   let projectId = typeof req.body.projectId === 'string' && z.string().uuid().safeParse(req.body.projectId).success ? req.body.projectId : undefined;
-  if (projectId && !assertProjectOwnership(projectId, auth?.userId)) {
+  if (projectId && !(await assertProjectOwnership(projectId, auth?.userId))) {
     for (const file of files) fs.rmSync(file.path, { force: true });
     return res.status(404).json({ error: 'Project not found.' });
   }
@@ -427,6 +933,14 @@ app.post('/api/materials/upload', upload.array('files', 10), async (req, res) =>
     if (!projectId) {
       projectId = createDraftProject(typeof req.body.topic === 'string' ? req.body.topic : 'Untitled lesson', auth?.userId, workspaceType);
       createdDraft = projectId;
+      if (auth?.userId) {
+        await supabaseCreateProject({
+          id: projectId,
+          ownerId: auth.userId,
+          workspaceType,
+          title: typeof req.body.topic === 'string' ? req.body.topic : 'Untitled lesson',
+        });
+      }
     }
     const boundProject = projectId;
     db.transaction(() => {
@@ -446,6 +960,23 @@ app.post('/api/materials/upload', upload.array('files', 10), async (req, res) =>
         if (auth?.userId) setMaterialOwner(row.id, auth.userId);
       }
     })();
+    if (auth?.userId) {
+      for (const row of extractedRows) {
+        await supabaseCreateMaterial({
+          id: row.id,
+          projectId: boundProject,
+          ownerId: auth.userId,
+          originalName: row.file.originalname.slice(0, 255),
+          storedName: path.basename(row.file.filename),
+          storagePath: '',
+          mimeType: row.file.mimetype,
+          byteSize: row.file.size,
+          extractedText: row.extracted.text.slice(0, 250000),
+          extractionMethod: row.extracted.method,
+          pageCount: row.extracted.pageCount,
+        });
+      }
+    }
 
     if (supabaseStatus().storageEnabled) {
       for (const row of extractedRows) {
@@ -453,6 +984,9 @@ app.post('/api/materials/upload', upload.array('files', 10), async (req, res) =>
           const bytes = fs.readFileSync(row.file.path);
           const storagePath = await uploadToSupabaseStorage('studystein-uploads', `${auth?.userId || 'local'}/${row.id}-${path.basename(row.file.filename)}`, bytes, row.file.mimetype);
           if (storagePath && auth?.userId) setMaterialOwner(row.id, auth.userId, storagePath);
+          if (storagePath && auth?.userId) {
+            await supabaseUpdateMaterialStorage(row.id, auth.userId, storagePath);
+          }
         } catch {
           // Local/tmp fallback remains functional.
         }
@@ -481,6 +1015,17 @@ app.post('/api/materials/upload', upload.array('files', 10), async (req, res) =>
 
 app.delete('/api/materials/:id', async (req, res) => {
   const auth = await resolveAuthContext(req);
+  if (auth?.userId) {
+    try {
+      const deleted = await supabaseDeleteMaterial(req.params.id, auth.userId);
+      if (deleted) {
+        res.json({ ok: true });
+        return;
+      }
+    } catch (error) {
+      return res.status(502).json({ error: errorMessage(error) });
+    }
+  }
   const materialRow = getMaterialRow(req.params.id);
   const material = db.prepare('SELECT id,stored_name FROM materials WHERE id=?').get(req.params.id) as { id: string; stored_name: string } | undefined;
   if (!material || !materialRow) return res.status(404).json({ error: 'Material not found.' });
@@ -503,12 +1048,14 @@ app.post('/api/generate', generateLimiter, async (req, res) => {
   if (!input.topic?.trim() && !input.materialIds.length && !input.pastedText?.trim()) {
     return res.status(400).json({ error: 'Enter a topic, upload material, or paste source text.' });
   }
-  if (input.projectId && !assertProjectOwnership(input.projectId, auth?.userId)) {
+  if (input.projectId && !(await assertProjectOwnership(input.projectId, auth?.userId))) {
     return res.status(404).json({ error: 'Project not found.' });
   }
 
   const materialRows = input.materialIds.length
-    ? (db.prepare(`SELECT id,project_id,original_name,extracted_text,page_count FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; project_id: string; original_name: string; extracted_text: string; page_count: number }>)
+    ? (auth?.userId
+      ? await supabaseGetMaterials(input.materialIds, auth.userId)
+      : db.prepare(`SELECT id,project_id,original_name,extracted_text,page_count FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; project_id: string; original_name: string; extracted_text: string; page_count: number }>)
     : [];
   if (materialRows.length !== input.materialIds.length) return res.status(400).json({ error: 'One or more selected materials are unavailable.' });
   if (input.projectId && materialRows.some(item => item.project_id !== input.projectId)) return res.status(403).json({ error: 'A material belongs to a different project.' });
@@ -524,6 +1071,20 @@ app.post('/api/generate', generateLimiter, async (req, res) => {
       sourceText,
     });
     const id = input.projectId || createDraftProject(generated.lesson.title, auth?.userId, input.workspaceType);
+    if (auth?.userId) {
+      if (!input.projectId) {
+        await supabaseCreateProject({
+          id,
+          ownerId: auth.userId,
+          workspaceType: input.workspaceType,
+          title: generated.lesson.title,
+          subject: input.subject,
+          grade: input.grade,
+          curriculum: input.curriculum,
+          prompt: input.prompt,
+        });
+      }
+    }
     const now = nowIso();
     db.prepare('UPDATE projects SET title=?,subject=?,grade=?,curriculum=?,prompt=?,lesson_json=?,status=?,updated_at=? WHERE id=?').run(
       generated.lesson.title,
@@ -536,6 +1097,17 @@ app.post('/api/generate', generateLimiter, async (req, res) => {
       now,
       id,
     );
+    if (auth?.userId) {
+      await supabaseUpdateProject(id, auth.userId, {
+        title: generated.lesson.title,
+        subject: input.subject || '',
+        grade: input.grade || '',
+        curriculum: input.curriculum || '',
+        prompt: input.prompt,
+        lesson_json: generated.lesson,
+        status: 'ready',
+      });
+    }
     const files = await createExports(id, generated.lesson, input.outputs, auth?.userId);
     const materialSummary = input.materialIds.length
       ? db.prepare(`SELECT id,original_name,extraction_method,page_count FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds)
@@ -556,6 +1128,15 @@ app.post('/api/generate', generateLimiter, async (req, res) => {
 
 app.get('/api/projects', async (req, res) => {
   const auth = await resolveAuthContext(req);
+  if (auth?.userId) {
+    try {
+      const projects = await supabaseListProjects(auth.userId);
+      res.json({ projects });
+      return;
+    } catch (error) {
+      return res.status(502).json({ error: errorMessage(error) });
+    }
+  }
   const projects = listProjectsForUser(auth?.userId).map(p => ({
     id: p.id,
     title: p.title,
@@ -572,8 +1153,35 @@ app.get('/api/projects', async (req, res) => {
 
 app.get('/api/projects/:id', async (req, res) => {
   const auth = await resolveAuthContext(req);
+  if (auth?.userId) {
+    try {
+      const project = await supabaseGetProject(req.params.id, auth.userId);
+      if (!project) return res.status(404).json({ error: 'Project not found.' });
+      const materials = await supabaseListMaterials(req.params.id, auth.userId);
+      const exports = await supabaseListExports(auth.userId, req.params.id);
+      res.json({
+        project: {
+          id: project.id,
+          title: project.title,
+          subject: project.subject,
+          grade: project.grade,
+          curriculum: project.curriculum,
+          prompt: project.prompt,
+          lesson: project.lesson_json,
+          status: project.status,
+          created_at: project.created_at,
+          updated_at: project.updated_at,
+        },
+        materials: materials.map(m => ({ ...m, headings: extractHeadings(String(m.extracted_text || '')) })),
+        exports,
+      });
+      return;
+    } catch (error) {
+      return res.status(502).json({ error: errorMessage(error) });
+    }
+  }
   const project = rowProject(req.params.id);
-  if (!project || !assertProjectOwnership(req.params.id, auth?.userId)) {
+  if (!project || !(await assertProjectOwnership(req.params.id, auth?.userId))) {
     return res.status(404).json({ error: 'Project not found.' });
   }
   const materialList = (db.prepare('SELECT id,original_name,mime_type,byte_size,extracted_text,extraction_method,page_count,created_at FROM materials WHERE project_id=? ORDER BY created_at').all(req.params.id) as Array<Record<string, unknown>>).map(m => ({
@@ -594,13 +1202,21 @@ app.get('/api/projects/:id', async (req, res) => {
 app.put('/api/projects/:id/lesson', requireTeacher, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const projectId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
+  if (auth?.userId) {
+    const project = await supabaseGetProject(projectId, auth.userId);
+    if (!project) return res.status(404).json({ error: 'Project not found.' });
+  } else {
   const project = rowProject(projectId);
-  if (!project || !assertProjectOwnership(projectId, auth?.userId)) {
+  if (!project || !(await assertProjectOwnership(projectId, auth?.userId))) {
     return res.status(404).json({ error: 'Project not found.' });
+  }
   }
   const parsed = LessonSchema.safeParse(req.body.lesson);
   if (!parsed.success) return res.status(400).json({ error: 'Lesson structure is invalid.', details: parsed.error.flatten() });
   db.prepare('UPDATE projects SET title=?,lesson_json=?,updated_at=? WHERE id=?').run(parsed.data.title, JSON.stringify(parsed.data), nowIso(), projectId);
+  if (auth?.userId) {
+    await supabaseUpdateProject(projectId, auth.userId, { title: parsed.data.title, lesson_json: parsed.data });
+  }
   res.json({ ok: true, lesson: parsed.data });
 });
 
@@ -608,7 +1224,7 @@ app.post('/api/projects/:id/exports', requireTeacher, async (req, res) => {
   const auth = await resolveAuthContext(req);
   const projectId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
   const project = rowProject(projectId);
-  if (!project || !assertProjectOwnership(projectId, auth?.userId)) {
+  if (!project || !(await assertProjectOwnership(projectId, auth?.userId))) {
     return res.status(404).json({ error: 'Project not found.' });
   }
   if (!project.lesson_json) return res.status(409).json({ error: 'Generate lesson content before exporting.' });
@@ -624,11 +1240,39 @@ app.post('/api/projects/:id/exports', requireTeacher, async (req, res) => {
 
 app.get('/api/exports', async (req, res) => {
   const auth = await resolveAuthContext(req);
+  if (auth?.userId) {
+    try {
+      res.json({ exports: await supabaseListExports(auth.userId) });
+      return;
+    } catch (error) {
+      return res.status(502).json({ error: errorMessage(error) });
+    }
+  }
   res.json({ exports: rowsExports(undefined, auth?.userId) });
 });
 
 app.get('/api/exports/:id/download', async (req, res) => {
   const auth = await resolveAuthContext(req);
+  if (auth?.userId) {
+    try {
+      const durable = await supabaseGetExport(req.params.id, auth.userId);
+      if (!durable || durable.status !== 'complete') return res.status(404).json({ error: 'Completed export not found.' });
+      if (durable.storage_path) {
+        const [bucket, ...rest] = String(durable.storage_path).split('/');
+        const signedUrl = await createSupabaseDownloadUrl(bucket, rest.join('/'));
+        if (signedUrl) return res.redirect(signedUrl);
+      }
+      const resolved = path.resolve(String(durable.file_path));
+      if (!resolved.startsWith(path.resolve(exportDir) + path.sep)) return res.status(403).json({ error: 'Export path is not permitted.' });
+      await fs.promises.access(resolved, fs.constants.R_OK);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.type(formatMime[String(durable.format)] || 'application/octet-stream');
+      return res.download(resolved, String(durable.file_name));
+    } catch (error) {
+      return res.status(error instanceof Error && 'code' in error ? 404 : 502).json({ error: 'Completed export is no longer available.' });
+    }
+  }
   const exportRow = getExportRow(req.params.id);
   const item = db.prepare('SELECT file_name,file_path,status,format FROM exports WHERE id=?').get(req.params.id) as { file_name: string; file_path: string; status: string; format: string } | undefined;
   if (!item || item.status !== 'complete') return res.status(404).json({ error: 'Completed export not found.' });
@@ -680,7 +1324,9 @@ app.post('/api/student/notes', generateLimiter, async (req, res) => {
   }
 
   const materialRows = input.materialIds.length
-    ? (db.prepare(`SELECT id,original_name,extracted_text FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; original_name: string; extracted_text: string }>)
+    ? (auth?.userId
+      ? await supabaseGetMaterials(input.materialIds, auth.userId)
+      : db.prepare(`SELECT id,original_name,extracted_text FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; original_name: string; extracted_text: string }>)
     : [];
   const sourceText = [input.pastedText || '', ...materialRows.map(m => `[Source: ${m.original_name}]\n${m.extracted_text}`)].filter(Boolean).join('\n\n');
 
@@ -1124,7 +1770,7 @@ app.post('/api/animation/plan', generateLimiter, async (req, res) => {
 app.post('/api/diagrams/generate', generateLimiter, async (req, res) => {
   const body = z.object({
     topic: z.string().trim().min(2).max(180),
-    diagramType: z.string().trim().min(2).max(80).default('Process Cycle'),
+    diagramType: z.string().trim().min(2).max(80).default('Concept diagram'),
     grade: z.string().max(40).optional(),
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Enter a topic for the diagram.' });
@@ -1155,12 +1801,23 @@ app.post('/api/tutor', async (req, res) => {
   let groundedOn: string[] = [];
 
   if (body.data.projectId) {
-    const project = rowProject(body.data.projectId);
-    if (!project || !assertProjectOwnership(body.data.projectId, auth?.userId)) {
-      return res.status(404).json({ error: 'Project not found.' });
+    let project: Record<string, unknown> | null | undefined;
+    let sources: Array<{ original_name: string; extracted_text: string }> = [];
+    if (auth?.userId) {
+      project = await supabaseGetProject(body.data.projectId, auth.userId);
+      if (!project) return res.status(404).json({ error: 'Project not found.' });
+      sources = (await supabaseListMaterials(body.data.projectId, auth.userId)).map(m => ({
+        original_name: String(m.original_name),
+        extracted_text: String(m.extracted_text),
+      }));
+    } else {
+      project = rowProject(body.data.projectId);
+      if (!project) return res.status(404).json({ error: 'Project not found.' });
+      sources = db.prepare('SELECT original_name,extracted_text FROM materials WHERE project_id=?').all(body.data.projectId) as Array<{ original_name: string; extracted_text: string }>;
     }
-    const sources = db.prepare('SELECT original_name,extracted_text FROM materials WHERE project_id=?').all(body.data.projectId) as Array<{ original_name: string; extracted_text: string }>;
-    const lesson = project.lesson_json ? (JSON.parse(String(project.lesson_json)) as { overview?: string; keyConcepts?: Array<{ term: string; explanation: string }> }) : {};
+    const lesson = project.lesson_json ? (typeof project.lesson_json === 'string'
+      ? JSON.parse(project.lesson_json) as { overview?: string; keyConcepts?: Array<{ term: string; explanation: string }> }
+      : project.lesson_json as { overview?: string; keyConcepts?: Array<{ term: string; explanation: string }> }) : {};
     topic = String(project.title);
     grade = String(project.grade || '');
     groundedOn = sources.map(x => x.original_name);

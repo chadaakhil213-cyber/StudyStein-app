@@ -4,9 +4,27 @@
 
 **Status:** core local workflows build and pass automated checks. Provider-backed generation remains unavailable until keys are configured locally.
 
+## Contextual Orchestration Update — 2026-12-20
+
+- Added a natural-language `/api/orchestrate` endpoint and Student Workspace composer. It classifies requests against a strict schema, uses active topic/grade/module, recent conversation and source excerpts, asks for clarification on low-confidence or context-free requests, and dispatches supported requests into existing tutor, notes, quiz, animation-plan, diagram, problem-visualization, discovery, voice-capability, and editable-PPTX workflows.
+- Provider preference is task-specific: Groq-first for intent, notes, quiz, and tutoring text; Gemini-first for problem visualisation, diagrams, and animation plans. Configured fallback providers continue to follow `AI_PROVIDER_ORDER`.
+- Added bounded session memory with a 30-day expiry. Signed-in sessions persist in Supabase `learning_sessions` under migration 004 and RLS; local unauthenticated sessions remain process-local. Uploaded source text is request-scoped and is not stored in that memory.
+- Added pattern-based redaction for email addresses, phone numbers, names introduced by “my name is”, and address phrases before AI prompts and session storage.
+- Replaced the fixed Physics Studio examples with AI-generated, schema-validated pendulum/projectile/wave/force/circuit specs and deterministic allow-listed renderers with parameter controls, measurements, and graphs.
+- Replaced the fixed Anatomy model collection with a general AI 3D Explorer using validated component hierarchies, allow-listed Three.js primitives, selection/visibility controls, rotation/zoom/pan, and exploded view. Product-specific specifications are not asserted without source material.
+- Replaced the fixed diagram layout selector with a natural-language focus field and a strict schema for AI-generated diagram nodes and connections.
+- AI Call is still recorded turn-by-turn rather than streaming. Local MP4 export is a scene-based silent film, not a narrated film; it is unavailable on Vercel. Live provider calls, Supabase migration application, production deployment, and real microphone/TTS interaction were not verified in this environment.
+
+## Staging Integration Update — 2026-12-20
+
+- Added authenticated Supabase repository paths for projects, materials, and exports, while retaining the local process store for unauthenticated development.
+- Added migration `005_private_storage_policies.sql` for per-user private upload/export objects.
+- Added `npm run test:live`, a credential-gated smoke script for Groq, Gemini, and Supabase. The current shell reported all integrations `not-tested` because credentials were absent.
+- Live provider, migration/RLS, Storage, authenticated cross-account, voice, and deployment verification remain blocked until credentials are available in a runtime environment.
+
 ## Implemented
 
-- React + TypeScript + Vite UI and Express + TypeScript API, bound to loopback for local development; SQLite-backed projects, materials, and export records.
+- React + TypeScript + Vite UI and Express + TypeScript API; authenticated projects, materials, and exports use Supabase repositories when configured, while unauthenticated local development uses process-local stores.
 - Topic-only, material-only, topic-plus-material, and pasted-text input; editable lesson preview, slide edits, local projects, export centre, tutor, and official YouTube API interface.
 - PDF, DOCX, and PPTX extraction; per-page PDF text references; OCR paths for images and scanned PDF pages, with a 12-page OCR cap.
 - Genuine PPTX, native-animation PPTX markup, PDF, DOCX, H.264 MP4 scene film, and self-contained interactive HTML ZIP export pipelines. Export records distinguish processing, success, and failure; download routes validate generated file size and content.

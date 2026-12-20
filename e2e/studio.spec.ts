@@ -50,19 +50,23 @@ test('student workspace enforces no quiz difficulty control and renders interact
   }
   await page.getByRole('group', { name: 'Workspace selector' }).getByRole('button', { name: 'Student' }).click();
   await expect(page.getByRole('heading', { name: /Master any chapter/i })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Ask StudyStein to do something' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Natural-language request' })).toBeVisible();
 
   // Check Quiz tab strictly omits any difficulty selector
   await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: 'Knowledge Quiz' }).click();
   await expect(page.getByRole('heading', { name: 'Student Knowledge Check' })).toBeVisible();
   await expect(page.getByLabel(/difficulty/i)).toHaveCount(0);
 
-  await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: '3D Anatomy' }).click();
-  await expect(page.getByRole('heading', { name: 'Human Heart' })).toBeVisible();
-  await expect(page.getByText(/Simplified illustrative model only/)).toBeVisible();
+  await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: '3D Explorer' }).click();
+  await expect(page.getByRole('heading', { name: 'Dynamic 3D Explorer' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: '3D object breakdown request' })).toBeVisible();
 
   // Check Physics Sim & Animation Studio render cleanly
   await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: 'Physics Sim' }).click();
-  await expect(page.getByRole('heading', { name: 'Nonlinear Simple Pendulum (RK4 Integration)' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'AI Physics Simulation Lab' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Physics simulation request' })).toBeVisible();
+  await expect(page.getByText(/Unsupported requests trigger a clarification/)).toBeVisible();
 
   await page.getByRole('navigation', { name: 'Student learning tools' }).getByRole('button', { name: 'Animations' }).click();
   await expect(page.getByLabel('CONCEPT OR TOPIC')).toBeVisible();
