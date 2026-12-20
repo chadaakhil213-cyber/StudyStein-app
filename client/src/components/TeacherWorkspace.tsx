@@ -28,9 +28,11 @@ import {
 import { api, apiBlob } from '../api';
 import type {
   ExportItem,
+  ExplorerScene,
   Format,
   Lesson,
   Material,
+  SimulationSpec,
   TeacherAssessment,
   YoutubeVideo,
 } from '../types';
@@ -132,6 +134,14 @@ export function TeacherWorkspace(props: Props) {
   const [subTab, setSubTab] = useState<TeacherSubTab>('lesson');
   const [activeTab, setActiveTab] = useState<'preview' | 'edit' | 'tutor'>('preview');
   const [activeSlide, setActiveSlide] = useState(0);
+  const [explorerScene, setExplorerScene] = useState<ExplorerScene | null>(null);
+  const [simulationSpec, setSimulationSpec] = useState<SimulationSpec | null>(null);
+  const studioContext = [
+    pastedText,
+    ...materials.map(material => material.text || material.extracted_text || ''),
+    lesson?.overview || '',
+    ...(lesson?.keyConcepts || []).map(concept => `${concept.term}: ${concept.explanation}`),
+  ].filter(Boolean).join('\n\n').slice(0, 28000);
 
   // YouTube Video Discovery
   const [searchQuery, setSearchQuery] = useState('');
@@ -292,7 +302,7 @@ export function TeacherWorkspace(props: Props) {
     { id: 'voice', label: 'AI Voice Studio', icon: Volume2 },
     { id: 'diagrams', label: 'Diagrams & Visuals', icon: Network },
     { id: 'animations', label: 'Explainer Animations', icon: Film },
-    { id: 'anatomy', label: '3D Anatomy', icon: HeartPulse },
+    { id: 'anatomy', label: '3D Explorer', icon: HeartPulse },
     { id: 'physics', label: 'Physics Lab', icon: Atom },
   ];
 
@@ -747,8 +757,25 @@ export function TeacherWorkspace(props: Props) {
           workspaceRole="teacher"
         />
       )}
-      {subTab === 'anatomy' && <AnatomyStudio />}
-      {subTab === 'physics' && <PhysicsStudio />}
+      {subTab === 'anatomy' && (
+        <AnatomyStudio
+          scene={explorerScene}
+          onSceneChange={setExplorerScene}
+          topic={topic}
+          grade={grade}
+          context={studioContext}
+        />
+      )}
+      {subTab === 'physics' && (
+        <PhysicsStudio
+          spec={simulationSpec}
+          onSpecChange={setSimulationSpec}
+          topic={topic}
+          subject={subject}
+          grade={grade}
+          context={studioContext}
+        />
+      )}
     </div>
   );
 }

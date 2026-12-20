@@ -37,3 +37,31 @@
 | Final production build | `npm run build` | **PASS** | Main entry 260.60 kB (80.21 kB gzip); largest shared studio chunk 632.53 kB (162.25 kB gzip), with Vite's >500 kB advisory warning. |
 | Dependency audit | `npm audit --audit-level=low` | **PASS (0 vulnerabilities)** | No dependency manifest changes were made. |
 | Supabase/Gemini/OpenRouter live verification | Not run | **BLOCKED** | Credentials were absent. No migration or external API call was attempted. |
+
+## Contextual Orchestration Follow-up — 2026-12-20
+
+| Check | Command | Outcome | Notes |
+|---|---|---|---|
+| TypeScript checks | `npm run typecheck` | **PASS** | Server and client checks exited `0`. |
+| Server unit tests | `npm test` | **PASS (47/47)** | 6 test files passed, including contextual memory, provider fallback, simulation schemas, and strict diagram node/connection validation. |
+| Production build and PPTX download | `npm run test:download` | **PASS** | Build succeeded; the production download returned a valid PPTX (105,142 bytes). Vite warns that the Voice Studio chunk is 594.45 kB, above its 500 kB advisory threshold. |
+| Desktop/mobile browser tests | `npm run test:e2e` | **PASS (8/8)** | Existing workspace smoke checks passed on desktop and mobile. These do not exercise live AI generation, voice, or authenticated storage. |
+| Dependency audit | `npm audit --audit-level=low` | **PASS (0 vulnerabilities)** | No dependency manifest changes were made. |
+| Local token-pattern scan | Repository source scan | **NO MATCHES** | Checked common GitHub, Google, AWS, and OpenAI token patterns. This is not equivalent to provider or GitHub secret scanning. |
+| GitHub Secret Scanning | GitHub API | **UNAVAILABLE (404)** | Secret scanning is disabled for this repository; uncommitted changes were not scanned by GitHub. |
+| GitHub Code Scanning | GitHub API | **UNAVAILABLE (403)** | Code scanning is not enabled for this repository. |
+| Live providers, Supabase migration/RLS, and deployment | Not run | **NOT TESTED** | No live provider credentials or deployment verification were available. |
+
+## Staging Integration Verification — 2026-12-20
+
+| Area | Outcome | Evidence |
+|---|---|---|
+| Feature branch | **PASS** | Work is preserved on `staging/integration-verification`; no commit or push was made. |
+| Supabase migrations | **REVIEWED, NOT APPLIED** | Migrations 001–004 were reviewed for compatibility; migration 005 adds private per-user Storage RLS. Applying requires staging Supabase credentials. |
+| Durable project/material/export repositories | **IMPLEMENTED, NOT LIVE-TESTED** | Authenticated routes use Supabase project/material/export repositories and private Storage helpers; local process stores remain the development fallback. |
+| Groq live request | **NOT TESTED** | `npm run test:live` reported `groq: not-tested` because `GROQ_API_KEY` was absent from the current shell. |
+| Gemini live request | **NOT TESTED** | `npm run test:live` reported `gemini: not-tested` because `GEMINI_API_KEY` was absent from the current shell. |
+| Supabase live request | **NOT TESTED** | `npm run test:live` reported `supabase: not-tested` because Supabase server credentials were absent from the current shell. |
+| Unit/type/build/E2E/PPTX | **PASS** | Typecheck passed; 47/47 unit tests passed; build passed; 8/8 desktop/mobile Playwright checks passed; a 105,142-byte PPTX downloaded and passed archive validation. |
+| Dependency audit | **PASS** | `npm audit --audit-level=low` reported 0 vulnerabilities. |
+| Voice/short-film/live AI | **NOT LIVE-VERIFIED** | Microphone/TTS, streamed voice, real provider generations, and narrated rendering remain blocked on credentials/browser/infrastructure verification. |

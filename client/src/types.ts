@@ -102,6 +102,41 @@ export interface StudentQuiz {
   questions: AssessmentQuestion[];
 }
 
+interface SimulationSpecBase {
+  title: string;
+  topic: string;
+  subject: string;
+  grade: string;
+  explanation: string;
+  limitationsNote: string;
+}
+
+export type SimulationSpec =
+  | (SimulationSpecBase & { model: 'pendulum'; parameters: { initialAngleDeg: number; lengthM: number; gravityMps2: number } })
+  | (SimulationSpecBase & { model: 'projectile'; parameters: { initialSpeedMps: number; launchAngleDeg: number; gravityMps2: number } })
+  | (SimulationSpecBase & { model: 'wave'; parameters: { amplitudeM: number; frequencyHz: number; wavelengthM: number } })
+  | (SimulationSpecBase & { model: 'force'; parameters: { massKg: number; forceN: number; initialVelocityMps: number } })
+  | (SimulationSpecBase & { model: 'circuit'; parameters: { voltageV: number; resistanceOhm: number } });
+
+export interface ExplorerComponent {
+  id: string;
+  name: string;
+  function: string;
+  parentId?: string;
+  geometry: 'box' | 'sphere' | 'cylinder' | 'cone' | 'torus';
+  position: [number, number, number];
+  dimensions: [number, number, number];
+  explodeDirection: [number, number, number];
+  color: 'navy' | 'blue' | 'indigo' | 'gold' | 'red' | 'green' | 'slate';
+}
+
+export interface ExplorerScene {
+  title: string;
+  topic: string;
+  components: ExplorerComponent[];
+  accuracyNote: string;
+}
+
 export interface TeacherAssessment {
   title: string;
   difficulty: 'easy' | 'moderate' | 'difficult' | 'mixed';

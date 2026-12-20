@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateLesson, providerStatus } from './ai.js';
+import { generateLesson, generateSimulationSpec, providerStatus } from './ai.js';
+import { DiagramVisualSchema } from './types.js';
 
 const envNames = ['GEMINI_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'AI_PROVIDER_ORDER', 'GROQ_MODEL', 'OPENROUTER_MODEL'];
 const original = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
@@ -23,6 +24,63 @@ const validLesson = {
 };
 
 describe('provider adapter safety',()=>{
+  it('accepts allow-listed diagram data and rejects dangling connections', () => {
+    const diagram = {
+      title: 'Water cycle',
+      subtitle: 'How water moves through the environment',
+      nodes: [
+        { id: 'evaporation', label: 'Evaporation', detail: 'Liquid water becomes vapour.', color: 'blue' },
+        { id: 'clouds', label: 'Clouds', detail: 'Water vapour cools and condenses.', color: 'indigo' },
+      ],
+      connections: [{ from: 'evaporation', to: 'clouds', label: 'condenses' }],
+    };
+
+    expect(DiagramVisualSchema.parse(diagram)).toEqual(diagram);
+    expect(() => DiagramVisualSchema.parse({
+      ...diagram,
+      connections: [{ from: 'evaporation', to: 'rain', label: 'falls' }],
+    })).toThrow();
+  });
+
+  it('routes generated simulation data through schema validation and a text provider fallback', async () => {
+    process.env.AI_PROVIDER_ORDER = 'gemini,groq';
+    process.env.GEMINI_API_KEY = '';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const specification = {
+      status: 'ready',
+      simulation: {
+        title: 'Pendulum motion',
+        topic: 'Pendulum',
+        subject: 'Physics',
+        grade: '9',
+        explanation: 'A pendulum swings because gravity pulls its bob toward the lowest point.',
+        limitationsNote: 'This renderer uses the small-angle approximation and omits air resistance.',
+        model: 'pendulum',
+        parameters: { initialAngleDeg: 20, lengthM: 1.2, gravityMps2: 9.81 },
+      },
+    };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(specification) } }] })),
+    );
+
+    const result = await generateSimulationSpec({
+      request: 'Show how a pendulum moves',
+      topic: 'Pendulum',
+      subject: 'Physics',
+      grade: '9',
+      context: '',
+    });
+
+    expect(result.provider).toBe('groq');
+    expect(result.result.status).toBe('ready');
+    if (result.result.status === 'ready' && result.result.simulation.model === 'pendulum') {
+      expect(result.result.simulation.parameters.lengthM).toBe(1.2);
+    } else {
+      throw new Error('Expected the generated pendulum specification.');
+    }
+    expect(fetchMock.mock.calls[0][0]).toContain('api.groq.com');
+  });
+
   it('returns only readiness flags rather than secret values',()=>{
     process.env.GEMINI_API_KEY='unit-test-secret';process.env.GROQ_API_KEY='';process.env.OPENROUTER_API_KEY='';
     const status=providerStatus();expect(status.gemini).toBe(true);expect(JSON.stringify(status)).not.toContain('unit-test-secret');

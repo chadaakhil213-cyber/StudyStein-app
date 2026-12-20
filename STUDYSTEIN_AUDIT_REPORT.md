@@ -78,7 +78,7 @@ Actual server usage exists for:
 - Deployment/runtime: `NODE_ENV`, `VERCEL`, `PORT`, `APP_ORIGIN`.
 - Storage: `MAX_UPLOAD_MB`, `DATABASE_PATH`, `UPLOAD_DIR`, `EXPORT_DIR`, `OCR_LANG`.
 
-The `.env.example` has every listed variable, but at least `GEMINI_MODEL=gemini-4-hydrogen` is not supported by evidence in this repository and requires live-provider verification.
+The `.env.example` has every listed variable. Gemini now defaults to `gemini-2.5-flash`, but account/model availability still requires live-provider verification.
 
 ## 2. Complete Feature Inventory and Status
 
@@ -181,7 +181,7 @@ The `.env.example` has every listed variable, but at least `GEMINI_MODEL=gemini-
 ### H-7. Live AI provider configuration is unverified and defaults include a suspicious Gemini model
 
 - **Affected:** `.env.example`, `server/ai.ts`
-- **Evidence:** No provider credentials were configured or used. `.env.example` defaults `GEMINI_MODEL=gemini-4-hydrogen`, and the audit did not find evidence that this model exists or is valid.
+- **Evidence:** No provider credentials were available in the shell. The Gemini default was reviewed and changed to `gemini-2.5-flash`; live account/model availability remains untested.
 - **Impact:** A deployment may report no usable provider or fail every Gemini call before fallback.
 - **Fix:** Replace with a verified available model, require explicit model configuration, add live provider smoke tests, and document provider-specific model availability.
 
@@ -552,3 +552,19 @@ The following changes were made after the initial read-only audit:
 - **Verification:** `npm run typecheck`, `npm test` (36 tests), `npm run build`, and `npm run test:e2e` (8 desktop/mobile checks) passed. The build still reports a main JavaScript chunk over 500 kB.
 
 These changes do **not** make the Student Workspace fully complete. Anatomy still uses fixed models, Physics still uses fixed scenarios rather than AI-generated specs, most business data remains in-memory, and live Supabase/provider behavior was not verified with credentials. The app should still be treated as not production-ready.
+
+## 17. Contextual AI Follow-up — 2026-12-20
+
+The implementation after the audit now replaces the previously fixed Physics scenarios and Anatomy models with AI-generated, schema-validated specifications rendered by allow-listed deterministic renderers. It also adds a contextual orchestration endpoint and session memory, and changes diagrams from a fixed layout-type selector to an optional natural-language diagram focus backed by a strict node/connection schema.
+
+Current verification: TypeScript checks passed; 47 server tests passed; the production build and PPTX download smoke passed (105,142-byte PPTX); 8 desktop/mobile Playwright checks passed; `npm audit --audit-level=low` reported 0 vulnerabilities. The build still warns that the Voice Studio chunk is 594.45 kB.
+
+Remaining gaps: AI Call is turn-based rather than streaming; local MP4 films have no narration and Vercel cannot render them; provider and Supabase live behavior and migration/RLS deployment are unverified; project/material/export metadata is not durably persisted across instances; and the browser suite does not exercise live generation, microphone/TTS, upload, or authenticated storage. Do not treat these changes as production deployment or as completion of the full acceptance conversation.
+
+## 18. Staging Integration Follow-up — 2026-12-20
+
+- Work is preserved on `staging/integration-verification`; no commit or push was made.
+- Authenticated project, material, and export routes now contain Supabase repository paths, and migration `005_private_storage_policies.sql` adds private per-user Storage RLS.
+- Migrations 001–005 were reviewed, but not applied because no Supabase runtime credentials were available to this shell.
+- `npm run test:live` is a credential-gated smoke command for Groq, Gemini, and Supabase. It reported `not-tested` for all three integrations in this environment.
+- Local typecheck, 47 unit tests, build, 8 desktop/mobile E2E tests, PPTX download validation, and dependency audit passed. Live providers, live authentication, cross-account isolation, microphone/TTS, narrated film rendering, and production deployment remain unverified.

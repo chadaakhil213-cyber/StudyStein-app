@@ -10,10 +10,10 @@ import { randomUUID } from 'node:crypto';
 
 const trackedEnv = [
   'GEMINI_API_KEY',
+  'GROQ_API_KEY',
   'AI_PROVIDER_ORDER',
   'GROQ_MODEL',
   'OPENROUTER_MODEL',
-  'GROQ_API_KEY',
   'OPENROUTER_API_KEY',
   'MISTRAL_API_KEY',
   'NVIDIA_API_KEY',
@@ -38,6 +38,89 @@ afterEach(() => {
 });
 
 describe('StudyStein platform APIs, schemas, and security checks', () => {
+  it('uses the active session topic and recent turns to interpret a follow-up doubt', async () => {
+    process.env.AI_PROVIDER_ORDER = 'gemini,groq';
+    process.env.GEMINI_API_KEY = 'gemini-test-key';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const intent = {
+      intent: 'ask_doubt',
+      topic: 'Human heart',
+      subject: 'Biology',
+      grade: '9',
+      contextSource: 'active_learning_session',
+      outputType: 'text',
+      parameters: {},
+      requiredCapabilities: ['text_generation'],
+      confidence: 0.98,
+      requiresClarification: false,
+      clarificationQuestion: null,
+    };
+    const providerPrompts: string[] = [];
+    const providerUrls: string[] = [];
+    const providerReplies = [
+      JSON.stringify(intent),
+      'The valves keep blood moving in one direction through the heart.',
+      JSON.stringify(intent),
+      'Think of the valves as one-way doors: they open to let blood through, then close to stop it flowing backward.',
+    ];
+    const originalFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('http://127.0.0.1:')) return originalFetch(input, init);
+      providerUrls.push(url);
+      const request = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+      providerPrompts.push(request.messages[1]?.content || '');
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: providerReplies.shift() } }],
+      }));
+    });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
+      const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+    });
+    const sessionId = randomUUID();
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/orchestrate`;
+    try {
+      const first = await originalFetch(baseUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          message: 'Explain the human heart valves. My name is Riya Shah, email riya@example.com.',
+          topic: 'Human heart',
+          subject: 'Biology',
+          grade: '9',
+          currentModule: 'call',
+        }),
+      });
+      expect(first.status).toBe(200);
+      expect((await first.json() as { message: string }).message).toContain('one direction');
+
+      const second = await originalFetch(baseUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sessionId,
+          message: 'Can you explain that again in simpler words?',
+          subject: 'Biology',
+          grade: '9',
+          currentModule: 'call',
+        }),
+      });
+      expect(second.status).toBe(200);
+      expect((await second.json() as { message: string }).message).toContain('one-way doors');
+      expect(providerPrompts[0]).toContain('Explain the human heart valves.');
+      expect(providerPrompts[0]).not.toContain('riya@example.com');
+      expect(providerPrompts[0]).not.toContain('Riya Shah');
+      expect(providerPrompts[2]).toContain('Human heart');
+      expect(providerPrompts[2]).toContain('student: Explain the human heart valves.');
+      expect(providerPrompts[2]).toContain('Can you explain that again in simpler words?');
+      expect(providerUrls[0]).toContain('api.groq.com');
+    } finally {
+      await new Promise(resolve => server.close(() => resolve(undefined)));
+    }
+  });
+
   it('validates problem diagram references and rejects underspecified API input', async () => {
     const visualization = {
       problemRestatement: 'Find the unknown distance using the stated speed and time.',
