@@ -1,12 +1,36 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateLesson, generateSimulationSpec, providerStatus } from './ai.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  answerQuestion,
+  DEFAULT_GEMINI_MODEL,
+  generateLesson,
+  generateSimulationSpec,
+  getProviderHealth,
+  ProviderExhaustedError,
+  providerStatus,
+  resetProviderHealthForTests,
+} from './ai.js';
 import { DiagramVisualSchema } from './types.js';
 
-const envNames = ['GEMINI_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'AI_PROVIDER_ORDER', 'GROQ_MODEL', 'OPENROUTER_MODEL'];
+const envNames = [
+  'GEMINI_API_KEY',
+  'GEMINI_MODEL',
+  'GROQ_API_KEY',
+  'GROQ_MODEL',
+  'MISTRAL_API_KEY',
+  'MISTRAL_MODEL',
+  'OPENROUTER_API_KEY',
+  'OPENROUTER_MODEL',
+  'AI_PROVIDER_ORDER',
+];
 const original = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+
+beforeEach(() => {
+  resetProviderHealthForTests();
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
+  resetProviderHealthForTests();
   for (const [name, value] of Object.entries(original)) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
@@ -128,5 +152,120 @@ describe('provider adapter safety',()=>{
     expect(result.provider).toBe('openrouter');
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls[2][0]).toContain('openrouter.ai');
+  });
+
+  it('defaults Gemini to gemini-helium', () => {
+    expect(DEFAULT_GEMINI_MODEL).toBe('gemini-helium');
+  });
+
+  it('supports Mistral JSON mode and array message content chunks without throwing', async () => {
+    process.env.AI_PROVIDER_ORDER = 'mistral';
+    process.env.GEMINI_API_KEY = '';
+    process.env.GROQ_API_KEY = '';
+    process.env.OPENROUTER_API_KEY = '';
+    process.env.MISTRAL_API_KEY = 'mistral-test-secret';
+    process.env.MISTRAL_MODEL = 'mistral-small-latest';
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({
+        choices: [{
+          message: {
+            content: [{ type: 'text', text: JSON.stringify(validLesson) }],
+          },
+        }],
+        usage: { prompt_tokens: 42, completion_tokens: 88 },
+      })),
+    );
+
+    const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(result.provider).toBe('mistral');
+    expect(result.lesson.title).toBe('Forces');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toContain('api.mistral.ai/v1/chat/completions');
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { model: string; response_format: { type: string } };
+    expect(body.model).toBe('mistral-small-latest');
+    expect(body.response_format.type).toBe('json_object');
+
+    const health = getProviderHealth();
+    expect(health.mistral.totalRequests).toBe(1);
+    expect(health.mistral.totalFailures).toBe(0);
+    expect(health.mistral.lastStatus).toBe(200);
+    expect(JSON.stringify(health)).not.toContain('mistral-test-secret');
+  });
+
+  it('does not retry permanent 400 or 404 errors and falls back immediately to Mistral', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq,openrouter,mistral';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    process.env.OPENROUTER_API_KEY = 'openrouter-test-key';
+    process.env.MISTRAL_API_KEY = 'mistral-test-key';
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'API key not valid' } }), { status: 400 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'model not found' } }), { status: 404 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })));
+
+    const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(result.provider).toBe('mistral');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    const health = getProviderHealth();
+    expect(health.groq.lastErrorCategory).toBe('auth');
+    expect(health.groq.inCooldown).toBe(true);
+    expect(health.openrouter.lastErrorCategory).toBe('not_found');
+    expect(health.mistral.lastStatus).toBe(200);
+  });
+
+  it('respects long Retry-After on HTTP 429 by placing the provider in cooldown and falling back without stalling', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq,mistral';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    process.env.MISTRAL_API_KEY = 'mistral-test-key';
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'Rate limit exceeded' } }), {
+        status: 429,
+        headers: { 'retry-after': '30' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })));
+
+    const first = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(first.provider).toBe('mistral');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getProviderHealth().groq.inCooldown).toBe(true);
+
+    // Second call skips cooling-down groq and tries healthy mistral first
+    const second = await generateLesson({ topic: 'Forces', prompt: 'Explain again', sourceText: '' });
+    expect(second.provider).toBe('mistral');
+    expect(fetchMock.mock.calls[2][0]).toContain('api.mistral.ai');
+  });
+
+  it('handles 5 consecutive tutor calls reliably and surfaces descriptive errors instead of swallowing failures', async () => {
+    process.env.AI_PROVIDER_ORDER = 'mistral';
+    process.env.MISTRAL_API_KEY = 'mistral-test-key';
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    for (let i = 1; i <= 5; i++) {
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+        choices: [{ message: { content: `Answer ${i}` } }],
+      })));
+      const res = await answerQuestion({ question: `Question ${i}`, topic: 'Forces', grade: '9', sourceText: '' });
+      expect(res.provider).toBe('mistral');
+      expect(res.text).toBe(`Answer ${i}`);
+    }
+    expect(getProviderHealth().mistral.totalRequests).toBe(5);
+    expect(getProviderHealth().mistral.totalFailures).toBe(0);
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'Invalid API key sk-secret12345678901234567890' } }), { status: 401 }));
+    let caught: unknown;
+    try {
+      await answerQuestion({ question: 'Question 6', topic: 'Forces', grade: '9', sourceText: '' });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ProviderExhaustedError);
+    const exhausted = caught as ProviderExhaustedError;
+    expect(exhausted.httpStatus).toBe(503);
+    expect(exhausted.message).toContain('MISTRAL_API_KEY');
+    expect(exhausted.message).not.toContain('sk-secret12345678901234567890');
   });
 });

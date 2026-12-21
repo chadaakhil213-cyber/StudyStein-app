@@ -10,8 +10,11 @@ const mocks = vi.hoisted(() => ({
   failQuizSessionDelete: false,
   supabaseStatus: vi.fn(),
   resolveAuthContext: vi.fn(),
+  supabaseListProjects: vi.fn(),
   signUp: vi.fn(),
   signInWithPassword: vi.fn(),
+  resend: vi.fn(),
+  getUser: vi.fn(),
   upsert: vi.fn(),
   from: vi.fn(),
 }));
@@ -19,10 +22,23 @@ const mocks = vi.hoisted(() => ({
 vi.mock('./supabase.js', () => ({
   supabaseStatus: mocks.supabaseStatus,
   resolveAuthContext: mocks.resolveAuthContext,
-  getSupabaseAnon: () => ({ auth: { signUp: mocks.signUp, signInWithPassword: mocks.signInWithPassword } }),
-  getSupabaseAdmin: () => ({ from: mocks.from }),
+  supabaseListProjects: mocks.supabaseListProjects,
+  getSupabaseAnon: () => ({ auth: { signUp: mocks.signUp, signInWithPassword: mocks.signInWithPassword, resend: mocks.resend, getUser: mocks.getUser } }),
+  getSupabaseAdmin: () => ({ auth: { getUser: mocks.getUser }, from: mocks.from }),
   createSupabaseDownloadUrl: vi.fn(),
+  downloadFromSupabaseStorage: vi.fn(async () => null),
+  supabaseDeleteProject: vi.fn(async () => true),
   uploadToSupabaseStorage: vi.fn(),
+  formatProfileDbError: (err: { code?: string; message?: string } | null | undefined) => ({
+    status: 502,
+    code: err?.code || 'profile_error',
+    error: err?.message || 'Profile error',
+  }),
+  diagnoseSupabaseProfiles: vi.fn(async () => ({
+    serviceKeyConfigured: true,
+    serviceKeyLooksLikeAnonKey: false,
+    status: 'ok',
+  })),
 }));
 
 import { app } from './app.js';
@@ -112,6 +128,29 @@ describe('authorization gates and teacher signup', () => {
       }
       return {
         upsert: mocks.upsert,
+        update: (values: { role?: string }) => {
+          const filters: Array<[string, unknown]> = [];
+          const builder: {
+            eq: (col: string, val: unknown) => typeof builder;
+            then: (resolve: (result: { error: null }) => unknown) => Promise<unknown>;
+          } = {
+            eq: (col, val) => {
+              filters.push([col, val]);
+              return builder;
+            },
+            then: async resolve => {
+              const idFilter = filters.find(([col]) => col === 'id')?.[1];
+              const roleFilter = filters.find(([col]) => col === 'role')?.[1];
+              if (typeof idFilter === 'string' && values.role && mocks.profiles.has(idFilter)) {
+                if (!roleFilter || mocks.profiles.get(idFilter) === roleFilter) {
+                  mocks.profiles.set(idFilter, values.role);
+                }
+              }
+              return resolve({ error: null });
+            },
+          };
+          return builder;
+        },
         select: () => ({
           eq: (_column: string, id: string) => ({
             maybeSingle: async () => ({
@@ -130,6 +169,8 @@ describe('authorization gates and teacher signup', () => {
       error: null,
     });
     mocks.signInWithPassword.mockReset();
+    mocks.resend.mockReset();
+    mocks.getUser.mockReset();
     delete process.env.TEACHER_SIGNUP_CODE;
   });
 
@@ -296,5 +337,211 @@ describe('authorization gates and teacher signup', () => {
     expect(response.status).toBe(201);
     expect((body.user as { role: string }).role).toBe('student');
     expect(mocks.upsertCalls[0].options.ignoreDuplicates).toBe(true);
+  });
+
+  it('returns 409 when signing up with an already-registered email (explicit error or empty identities)', async () => {
+    mocks.signUp.mockResolvedValueOnce({
+      data: { user: null, session: null },
+      error: { message: 'User already registered' },
+    });
+    const explicitDup = await send('/api/auth/signup', {
+      method: 'POST',
+      body: { email: 'StudentA@Example.Test', password: 'valid-password', role: 'student' },
+    });
+    expect(explicitDup.response.status).toBe(409);
+
+    mocks.signUp.mockResolvedValueOnce({
+      data: { user: { id: 'existing-id', email: 'studenta@example.test', identities: [] }, session: null },
+      error: null,
+    });
+    const hiddenDup = await send('/api/auth/signup', {
+      method: 'POST',
+      body: { email: 'studenta@example.test', password: 'valid-password', role: 'student' },
+    });
+    expect(hiddenDup.response.status).toBe(409);
+  });
+
+  it('backfills a missing student profile row on sign-in without downgrading an existing teacher', async () => {
+    mocks.signInWithPassword.mockResolvedValueOnce({
+      data: {
+        user: { id: 'student-b-id', email: 'studentb@example.test' },
+        session: { access_token: 'student-b-token' },
+      },
+      error: null,
+    });
+    const studentSignIn = await send('/api/auth/signin', {
+      method: 'POST',
+      body: { email: '  StudentB@Example.test ', password: 'valid-password' },
+    });
+    expect(studentSignIn.response.status).toBe(200);
+    expect((studentSignIn.body.user as { role: string }).role).toBe('student');
+    expect(mocks.profiles.get('student-b-id')).toBe('student');
+    expect(mocks.upsertCalls[0].options.ignoreDuplicates).toBe(true);
+
+    mocks.profiles.set('existing-teacher-id', 'teacher');
+    mocks.signInWithPassword.mockResolvedValueOnce({
+      data: {
+        user: { id: 'existing-teacher-id', email: 'teacher@example.test' },
+        session: { access_token: 'teacher-token-2' },
+      },
+      error: null,
+    });
+    const teacherSignIn = await send('/api/auth/signin', {
+      method: 'POST',
+      body: { email: 'teacher@example.test', password: 'valid-password' },
+    });
+    expect(teacherSignIn.response.status).toBe(200);
+    expect((teacherSignIn.body.user as { role: string }).role).toBe('teacher');
+    expect(mocks.profiles.get('existing-teacher-id')).toBe('teacher');
+  });
+
+  it('rejects cross-origin refresh cookie requests without matching Origin or custom header', async () => {
+    const blocked = await send('/api/auth/refresh', {
+      method: 'POST',
+      headers: { origin: 'https://evil.example' },
+    });
+    expect(blocked.response.status).toBe(403);
+  });
+
+  it('scopes project reads per authenticated student userId', async () => {
+    const queriedOwners: string[] = [];
+    mocks.resolveAuthContext.mockImplementation(async (req: { headers: { authorization?: string } }) => {
+      const token = req.headers.authorization?.replace(/^Bearer /, '');
+      if (token === 'student-a') return { userId: 'student-a-id', email: 'a@example.test', role: 'student' };
+      if (token === 'student-b') return { userId: 'student-b-id', email: 'b@example.test', role: 'student' };
+      return null;
+    });
+    mocks.supabaseListProjects.mockImplementation(async (userId: string) => {
+      queriedOwners.push(userId);
+      return [{ id: `proj-${userId}`, owner_id: userId, title: `Notes for ${userId}` }];
+    });
+
+    const aRes = await send('/api/projects', { token: 'student-a' });
+    const bRes = await send('/api/projects', { token: 'student-b' });
+    expect(aRes.response.status).toBe(200);
+    expect(bRes.response.status).toBe(200);
+    expect(queriedOwners).toEqual(['student-a-id', 'student-b-id']);
+    expect((aRes.body.projects as Array<{ id: string }>)[0].id).toBe('proj-student-a-id');
+    expect((bRes.body.projects as Array<{ id: string }>)[0].id).toBe('proj-student-b-id');
+  });
+
+  it('maps unconfirmed email sign-in to 403 with actionable guidance', async () => {
+    mocks.signInWithPassword.mockResolvedValueOnce({
+      data: { user: null, session: null },
+      error: { message: 'Email not confirmed' },
+    });
+    const res = await send('/api/auth/signin', {
+      method: 'POST',
+      body: { email: 'newstudent@example.test', password: 'valid-password' },
+    });
+    expect(res.response.status).toBe(403);
+    expect(res.body.code).toBe('email_not_confirmed');
+    expect(String(res.body.error)).toContain('Resend verification email');
+  });
+
+  it('maps Supabase free-tier email rate limit errors to 429 during signup and resend', async () => {
+    mocks.signUp.mockResolvedValueOnce({
+      data: { user: null, session: null },
+      error: { message: 'email rate limit exceeded' },
+    });
+    const signupRes = await send('/api/auth/signup', {
+      method: 'POST',
+      body: { email: 'student@example.test', password: 'valid-password', role: 'student' },
+    });
+    expect(signupRes.response.status).toBe(429);
+    expect(signupRes.body.code).toBe('rate_limited');
+
+    mocks.resend.mockResolvedValueOnce({ error: { message: 'over_email_send_rate_limit' } });
+    const resendRateRes = await send('/api/auth/resend-confirmation', {
+      method: 'POST',
+      body: { email: 'student@example.test' },
+    });
+    expect(resendRateRes.response.status).toBe(429);
+
+    mocks.resend.mockResolvedValueOnce({ error: null });
+    const resendOkRes = await send('/api/auth/resend-confirmation', {
+      method: 'POST',
+      body: { email: 'student@example.test' },
+    });
+    expect(resendOkRes.response.status).toBe(200);
+    expect(resendOkRes.body.ok).toBe(true);
+  });
+
+  it('verifies confirmation link tokens on /api/auth/session and enforces origin check', async () => {
+    const crossOrigin = await send('/api/auth/session', {
+      method: 'POST',
+      headers: { origin: 'https://evil.example' },
+      body: { accessToken: 'valid-enough-access-token' },
+    });
+    expect(crossOrigin.response.status).toBe(403);
+
+    mocks.getUser.mockResolvedValueOnce({ data: { user: null }, error: { message: 'invalid jwt' } });
+    const badToken = await send('/api/auth/session', {
+      method: 'POST',
+      headers: { 'x-requested-with': 'StudyStein' },
+      body: { accessToken: 'expired-or-bad-token-1234' },
+    });
+    expect(badToken.response.status).toBe(401);
+
+    mocks.getUser.mockResolvedValueOnce({
+      data: { user: { id: 'verified-id', email: 'verified@example.test' } },
+      error: null,
+    });
+    const goodToken = await send('/api/auth/session', {
+      method: 'POST',
+      headers: { 'x-requested-with': 'StudyStein' },
+      body: { accessToken: 'valid-confirmed-token-1234' },
+    });
+    expect(goodToken.response.status).toBe(200);
+    expect((goodToken.body.user as { email: string; role: string }).email).toBe('verified@example.test');
+    expect((goodToken.body.user as { role: string }).role).toBe('student');
+  });
+
+  it('promotes a trigger-inserted student profile to teacher when a valid teacher code is supplied', async () => {
+    process.env.TEACHER_SIGNUP_CODE = 'a-long-random-teacher-code';
+    mocks.profiles.set('trigger-teacher-id', 'student');
+    mocks.signUp.mockResolvedValueOnce({
+      data: {
+        user: { id: 'trigger-teacher-id', email: 't@example.test' },
+        session: { access_token: 'teacher-created-token' },
+      },
+      error: null,
+    });
+    const { response, body } = await send('/api/auth/signup', {
+      method: 'POST',
+      body: {
+        email: 't@example.test',
+        password: 'valid-password',
+        role: 'teacher',
+        teacherCode: 'a-long-random-teacher-code',
+      },
+    });
+    expect(response.status).toBe(201);
+    expect((body.user as { role: string }).role).toBe('teacher');
+    expect(mocks.profiles.get('trigger-teacher-id')).toBe('teacher');
+  });
+
+  it('never downgrades an existing admin profile during teacher signup', async () => {
+    process.env.TEACHER_SIGNUP_CODE = 'a-long-random-teacher-code';
+    mocks.profiles.set('existing-admin-id', 'admin');
+    mocks.signUp.mockResolvedValueOnce({
+      data: {
+        user: { id: 'existing-admin-id', email: 'admin@example.test' },
+        session: { access_token: 'admin-token' },
+      },
+      error: null,
+    });
+    const { response, body } = await send('/api/auth/signup', {
+      method: 'POST',
+      body: {
+        email: 'admin@example.test',
+        password: 'valid-password',
+        role: 'teacher',
+        teacherCode: 'a-long-random-teacher-code',
+      },
+    });
+    expect(response.status).toBe(201);
+    expect((body.user as { role: string }).role).toBe('admin');
+    expect(mocks.profiles.get('existing-admin-id')).toBe('admin');
   });
 });

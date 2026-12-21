@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -25,7 +25,7 @@ import {
   X,
   Youtube,
 } from 'lucide-react';
-import { api, setAuthToken } from './api';
+import { api, apiBlob, setAuthToken } from './api';
 import type { ExportItem, Format, Lesson, Material, Project, WorkspaceRole } from './types';
 import { AdminWorkspace } from './components/AdminWorkspace';
 const StudentWorkspace = lazy(() => import('./components/StudentWorkspace').then(module => ({ default: module.StudentWorkspace })));
@@ -95,15 +95,51 @@ export default function App() {
   const [authSignupRole, setAuthSignupRole] = useState<'student' | 'teacher'>('student');
   const [teacherCode, setTeacherCode] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
+  const [showResendConfirmation, setShowResendConfirmation] = useState(false);
+  const [resendBusy, setResendBusy] = useState(false);
+
+  const didTryRefreshRef = useRef(false);
+  const didCheckHashRef = useRef(false);
+
+  const resetWorkspaceState = useCallback(() => {
+    setProjectId('');
+    setTopic('');
+    setLesson(null);
+    setMaterials([]);
+    setPastedText('');
+    setProjects([]);
+    setExportsList([]);
+    setUploadError('');
+    setView('create');
+  }, []);
 
   const refreshData = useCallback(async () => {
     try {
-      const [s, a] = await Promise.all([
+      const [s, initialAuth] = await Promise.all([
         api<{ providers: Record<string, boolean>; deployment?: typeof deploymentInfo }>('/api/status'),
         api<typeof authStatus>('/api/auth/status'),
       ]);
       setProviders(s.providers);
       setDeploymentInfo(s.deployment || {});
+
+      let a = initialAuth;
+      if (a.authEnabled && !a.authenticated && !didTryRefreshRef.current) {
+        didTryRefreshRef.current = true;
+        try {
+          const refreshed = await api<{ accessToken: string; user: { userId: string; email: string; role: WorkspaceRole } }>('/api/auth/refresh', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'X-Requested-With': 'StudyStein' },
+          });
+          setAuthToken(refreshed.accessToken);
+          a = { authEnabled: true, authenticated: true, user: refreshed.user };
+        } catch {
+          setAuthToken(null);
+        }
+      }
+
       setAuthStatus(a);
       setAuthModalOpen(a.authEnabled && !a.authenticated);
       if (a.authEnabled && !a.authenticated) {
@@ -131,11 +167,56 @@ export default function App() {
   }, [authStatus]);
 
   useEffect(() => {
+    const rawHash = window.location.hash;
+    if (rawHash && !didCheckHashRef.current && (rawHash.includes('access_token=') || rawHash.includes('error_description='))) {
+      didCheckHashRef.current = true;
+      const hashParams = new URLSearchParams(rawHash.replace(/^#/, ''));
+      const accessToken = hashParams.get('access_token');
+      const refreshToken = hashParams.get('refresh_token');
+      const hashError = hashParams.get('error_description');
+      // Immediately strip tokens/errors from URL bar and history.
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+
+      if (hashError) {
+        setAuthError(hashError.replace(/\+/g, ' '));
+        setAuthModalOpen(true);
+        void refreshData();
+        return;
+      }
+      if (accessToken) {
+        void (async () => {
+          try {
+            const verified = await api<{ accessToken: string; user: { userId: string; email: string; role: WorkspaceRole } }>('/api/auth/session', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json', 'X-Requested-With': 'StudyStein' },
+              body: JSON.stringify({ accessToken, ...(refreshToken ? { refreshToken } : {}) }),
+            });
+            resetWorkspaceState();
+            setAuthToken(verified.accessToken);
+            setAuthStatus({ authEnabled: true, authenticated: true, user: verified.user });
+            setWorkspaceRole(verified.user.role);
+            setAuthModalOpen(false);
+            setAuthError('');
+            setAuthNotice('');
+            setShowResendConfirmation(false);
+            setNotice(`Email verified! Signed in as ${verified.user.email}.`);
+            await refreshData();
+          } catch (e) {
+            setAuthError(e instanceof Error ? e.message : 'Verification link is invalid or expired.');
+            setAuthModalOpen(true);
+            await refreshData();
+          }
+        })();
+        return;
+      }
+    }
+
     void refreshData();
     if ('serviceWorker' in navigator) {
       void navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
-  }, [refreshData]);
+  }, [refreshData, resetWorkspaceState]);
 
   const completedCount = useMemo(() => exportsList.filter(x => x.status === 'complete').length, [exportsList]);
   const toggleFormat = (format: Format) =>
@@ -274,55 +355,121 @@ export default function App() {
     }
   };
 
+  const downloadExport = async (item: ExportItem) => {
+    if (!item.id) return;
+    setError('');
+    try {
+      const blob = await apiBlob(`/api/exports/${item.id}/download`);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = item.file_name || item.fileName || `studystein-export.${item.format}`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not download export.');
+    }
+  };
+
+  const handleResendConfirmation = async () => {
+    const normalizedEmail = authEmail.trim().toLowerCase();
+    if (!normalizedEmail) {
+      setAuthError('Enter your email address above first.');
+      return;
+    }
+    setResendBusy(true);
+    setAuthError('');
+    setAuthNotice('');
+    try {
+      const res = await api<{ ok: boolean; message: string }>('/api/auth/resend-confirmation', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', 'X-Requested-With': 'StudyStein' },
+        body: JSON.stringify({ email: normalizedEmail }),
+      });
+      setAuthNotice(res.message);
+    } catch (e) {
+      setAuthError(e instanceof Error ? e.message : 'Could not resend confirmation email.');
+    } finally {
+      setResendBusy(false);
+    }
+  };
+
   const handleAuthSubmit = async (ev: FormEvent) => {
     ev.preventDefault();
     setAuthBusy(true);
     setError('');
+    setAuthError('');
+    setAuthNotice('');
+    const normalizedEmail = authEmail.trim().toLowerCase();
     try {
       if (authMode === 'signin') {
         const res = await api<{ accessToken: string; user: { userId: string; email: string; role: WorkspaceRole } }>('/api/auth/signin', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ email: authEmail, password: authPassword }),
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', 'X-Requested-With': 'StudyStein' },
+          body: JSON.stringify({ email: normalizedEmail, password: authPassword }),
         });
+        resetWorkspaceState();
         setAuthToken(res.accessToken);
         setAuthStatus({ authEnabled: true, authenticated: true, user: res.user });
         setWorkspaceRole(res.user.role);
         setAuthModalOpen(false);
+        setShowResendConfirmation(false);
         setNotice(`Signed in as ${res.user.email}.`);
         await refreshData();
       } else {
         const res = await api<{ accessToken: string | null; user: { userId: string; email: string; role: WorkspaceRole } | null; needsEmailVerification: boolean }>('/api/auth/signup', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', 'X-Requested-With': 'StudyStein' },
           body: JSON.stringify({
-            email: authEmail,
+            email: normalizedEmail,
             password: authPassword,
             role: authSignupRole,
             ...(authSignupRole === 'teacher' ? { teacherCode } : {}),
           }),
         });
+        setTeacherCode('');
         if (res.accessToken && res.user) {
+          resetWorkspaceState();
           setAuthToken(res.accessToken);
           setAuthStatus({ authEnabled: true, authenticated: true, user: res.user });
           setWorkspaceRole(res.user.role);
           setAuthModalOpen(false);
+          setShowResendConfirmation(false);
           setNotice(`Account created for ${res.user.email}.`);
           await refreshData();
         } else {
           setAuthMode('signin');
-          setNotice('Check your email to verify your StudyStein account before signing in.');
+          setShowResendConfirmation(true);
+          setAuthNotice('Account created! Check your email to confirm before signing in. If using Supabase free tier and no email arrives, click Resend below or turn off "Confirm email" in Supabase Auth settings.');
         }
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Authentication failed.');
+      const msg = e instanceof Error ? e.message : 'Authentication failed.';
+      setAuthError(msg);
+      if (/not been confirmed|not confirmed/i.test(msg)) {
+        setShowResendConfirmation(true);
+      }
     } finally {
+      setAuthPassword('');
       setAuthBusy(false);
     }
   };
 
   const signOut = () => {
+    void api('/api/auth/signout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-Requested-With': 'StudyStein' },
+    }).catch(() => {});
     setAuthToken(null);
+    resetWorkspaceState();
+    setError('');
+    setAuthError('');
+    setAuthNotice('');
+    setShowResendConfirmation(false);
     setAuthStatus(prev => ({ ...prev, authenticated: false, user: null }));
     setAuthMode('signin');
     setNotice('Signed out of cloud session.');
@@ -508,49 +655,59 @@ export default function App() {
             </div>
           )}
 
-          {workspaceRole === 'admin' && view === 'create' && <AdminWorkspace />}
+          {(!authStatus.authEnabled || authStatus.authenticated) && (
+            <>
+              {workspaceRole === 'admin' && view === 'create' && <AdminWorkspace key={authStatus.user?.userId || 'local'} />}
 
-          <Suspense fallback={<div className="studio-empty" role="status"><LoaderCircle size={24} className="spin" /><b>Opening workspace…</b></div>}>
-            {workspaceRole === 'student' && view === 'create' && (
-              <StudentWorkspace onError={setError} onNotice={setNotice} />
-            )}
+              <Suspense fallback={<div className="studio-empty" role="status"><LoaderCircle size={24} className="spin" /><b>Opening workspace…</b></div>}>
+                {workspaceRole === 'student' && view === 'create' && (
+                  <StudentWorkspace
+                    key={authStatus.user?.userId || 'local'}
+                    sessionScopeKey={authStatus.user?.userId || 'local'}
+                    onError={setError}
+                    onNotice={setNotice}
+                  />
+                )}
 
-            {workspaceRole === 'teacher' && view === 'create' && (
-              <TeacherWorkspace
-                topic={topic}
-                setTopic={setTopic}
-                subject={subject}
-                setSubject={setSubject}
-                grade={grade}
-                setGrade={setGrade}
-                curriculum={curriculum}
-                setCurriculum={setCurriculum}
-                prompt={prompt}
-                setPrompt={setPrompt}
-                outputs={outputs}
-                toggleFormat={toggleFormat}
-                projectId={projectId}
-                materials={materials}
-                pastedText={pastedText}
-                setPastedText={setPastedText}
-                uploadBusy={uploadBusy}
-                uploadError={uploadError}
-                onFileChange={onFileChange}
-                removeMaterial={removeMaterial}
-                busy={busy}
-                busyLabel={busyLabel}
-                generate={generate}
-                lesson={lesson}
-                setLesson={setLesson}
-                saveLesson={saveLesson}
-                exportMore={exportMore}
-                exportsList={exportsList}
-                onOpenExports={() => setView('exports')}
-                onError={setError}
-                onNotice={setNotice}
-              />
-            )}
-          </Suspense>
+                {workspaceRole === 'teacher' && view === 'create' && (
+                  <TeacherWorkspace
+                    key={authStatus.user?.userId || 'local'}
+                    topic={topic}
+                    setTopic={setTopic}
+                    subject={subject}
+                    setSubject={setSubject}
+                    grade={grade}
+                    setGrade={setGrade}
+                    curriculum={curriculum}
+                    setCurriculum={setCurriculum}
+                    prompt={prompt}
+                    setPrompt={setPrompt}
+                    outputs={outputs}
+                    toggleFormat={toggleFormat}
+                    projectId={projectId}
+                    materials={materials}
+                    pastedText={pastedText}
+                    setPastedText={setPastedText}
+                    uploadBusy={uploadBusy}
+                    uploadError={uploadError}
+                    onFileChange={onFileChange}
+                    removeMaterial={removeMaterial}
+                    busy={busy}
+                    busyLabel={busyLabel}
+                    generate={generate}
+                    lesson={lesson}
+                    setLesson={setLesson}
+                    saveLesson={saveLesson}
+                    exportMore={exportMore}
+                    exportsList={exportsList}
+                    onOpenExports={() => setView('exports')}
+                    onError={setError}
+                    onNotice={setNotice}
+                  />
+                )}
+              </Suspense>
+            </>
+          )}
 
           {view === 'projects' && (
             <section className="content-view">
@@ -616,7 +773,7 @@ export default function App() {
                         <span className={`status-badge ${item.status}`}>{item.status === 'complete' ? 'Ready' : item.status === 'failed' ? 'Failed' : 'Preparing'}</span>
                         <span className="size-cell">{formatBytes(item.byte_size || item.bytes)}</span>
                         {item.status === 'complete' && item.id ? (
-                          <a className="download-link" href={`/api/exports/${item.id}/download`} download><ArrowDownToLine size={16} />Download</a>
+                          <button type="button" className="download-link" onClick={() => void downloadExport(item)}><ArrowDownToLine size={16} />Download</button>
                         ) : (
                           <span className="export-error" title={item.error}>{item.error || 'Unavailable'}</span>
                         )}
@@ -708,14 +865,35 @@ export default function App() {
                 <button type="button" className="icon-btn" aria-label="Close" onClick={() => setAuthModalOpen(false)}><X size={16} /></button>
               )}
             </div>
+            {authError && (
+              <div className="alert error-alert" role="alert">
+                <AlertCircle size={16} />
+                <span>{authError}</span>
+              </div>
+            )}
+            {authNotice && (
+              <div className="alert success-alert" role="status">
+                <Check size={16} />
+                <span>{authNotice}</span>
+              </div>
+            )}
             <form onSubmit={e => void handleAuthSubmit(e)} className="studio-stack">
               <div>
                 <label className="field-label" htmlFor="auth-email">EMAIL</label>
-                <input id="auth-email" type="email" required className="studio-input" value={authEmail} onChange={e => setAuthEmail(e.target.value)} />
+                <input id="auth-email" type="email" required autoComplete="email" className="studio-input" value={authEmail} onChange={e => setAuthEmail(e.target.value)} />
               </div>
               <div>
                 <label className="field-label" htmlFor="auth-pass">PASSWORD</label>
-                <input id="auth-pass" type="password" required minLength={8} className="studio-input" value={authPassword} onChange={e => setAuthPassword(e.target.value)} />
+                <input
+                  id="auth-pass"
+                  type="password"
+                  required
+                  minLength={authMode === 'signup' ? 8 : 1}
+                  autoComplete={authMode === 'signin' ? 'current-password' : 'new-password'}
+                  className="studio-input"
+                  value={authPassword}
+                  onChange={e => setAuthPassword(e.target.value)}
+                />
               </div>
               {authMode === 'signup' && (
                 <div>
@@ -732,13 +910,33 @@ export default function App() {
                   <input id="teacher-code" type="password" required className="studio-input" value={teacherCode} onChange={e => setTeacherCode(e.target.value)} />
                 </div>
               )}
-              <div className="studio-btn-group">
-                <button type="submit" className="primary-btn" disabled={authBusy}>
-                  {authBusy ? <LoaderCircle size={14} className="spin" /> : authMode === 'signin' ? 'Sign in' : 'Sign up'}
-                </button>
-                <button type="button" className="secondary-btn" onClick={() => setAuthMode(m => (m === 'signin' ? 'signup' : 'signin'))}>
-                  {authMode === 'signin' ? 'Need an account?' : 'Have an account?'}
-                </button>
+              {showResendConfirmation && (
+                <p className="auth-inline-tip">
+                  Supabase's default email sender only sends ~2 confirmation emails per hour. If the link does not arrive, configure custom SMTP (such as Resend) with a verified sender domain in Supabase Dashboard → Authentication → Emails → SMTP Settings.
+                </p>
+              )}
+              <div className="auth-modal-actions">
+                <div className="studio-btn-group">
+                  <button type="submit" className="primary-btn" disabled={authBusy}>
+                    {authBusy ? <LoaderCircle size={14} className="spin" /> : authMode === 'signin' ? 'Sign in' : 'Sign up'}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => {
+                      setAuthError('');
+                      setAuthNotice('');
+                      setAuthMode(m => (m === 'signin' ? 'signup' : 'signin'));
+                    }}
+                  >
+                    {authMode === 'signin' ? 'Need an account?' : 'Have an account?'}
+                  </button>
+                </div>
+                {showResendConfirmation && (
+                  <button type="button" className="secondary-btn" disabled={resendBusy} onClick={() => void handleResendConfirmation()}>
+                    {resendBusy ? <><LoaderCircle size={14} className="spin" /> Sending…</> : 'Resend verification email'}
+                  </button>
+                )}
               </div>
             </form>
           </div>

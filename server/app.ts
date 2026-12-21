@@ -42,7 +42,9 @@ import {
   generateSmartNotes,
   generateStudentQuiz,
   generateTeacherAssessment,
+  getProviderHealth,
   interpretOrchestrationIntent,
+  ProviderExhaustedError,
   providerStatus,
 } from './ai.js';
 import { extractHeadings, extractMaterial } from './extract.js';
@@ -64,12 +66,14 @@ import {
 import { captureServerError } from './sentry.js';
 import {
   createSupabaseDownloadUrl,
+  downloadFromSupabaseStorage,
   getSupabaseAdmin,
   getSupabaseAnon,
   resolveAuthContext,
   supabaseStatus,
   uploadToSupabaseStorage,
   supabaseCreateProject,
+  supabaseDeleteProject,
   supabaseUpdateProject,
   supabaseGetProject,
   supabaseListProjects,
@@ -82,6 +86,8 @@ import {
   supabaseUpdateExport,
   supabaseGetExport,
   supabaseUpdateMaterialStorage,
+  formatProfileDbError,
+  diagnoseSupabaseProfiles,
 } from './supabase.js';
 import {
   LearningMemorySchema,
@@ -203,12 +209,78 @@ function errorMessage(error: unknown) {
 
 function isProviderConfigurationError(error: unknown) {
   const message = errorMessage(error).toLowerCase();
-  return (
-    message.includes('not configured') ||
-    message.includes('no ai provider is configured') ||
-    message.includes('no provider is configured') ||
-    message.includes('requires')
-  );
+  return message.includes('no ai provider is configured') || message.includes('is not configured');
+}
+
+function statusForAiError(error: unknown): number {
+  if (error instanceof ProviderExhaustedError) return error.httpStatus;
+  if (isProviderConfigurationError(error)) return 503;
+  return 502;
+}
+
+async function getRequestAuth(req: express.Request) {
+  if (req.auth) return req.auth;
+  return resolveAuthContext(req);
+}
+
+const REFRESH_COOKIE_NAME = 'studystein_rt';
+
+function parseCookieHeader(header: string | undefined): Record<string, string> {
+  if (!header) return {};
+  const out: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function requestIsHttps(req: express.Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return req.secure || proto === 'https' || process.env.NODE_ENV === 'production' || isVercel;
+}
+
+function setRefreshCookie(req: express.Request, res: express.Response, token: string) {
+  if (!requestIsHttps(req)) return;
+  res.cookie(REFRESH_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+    path: '/api/auth',
+    maxAge: 30 * 24 * 60 * 60 * 1000,
+  });
+}
+
+function clearRefreshCookie(req: express.Request, res: express.Response) {
+  if (!requestIsHttps(req)) return;
+  res.clearCookie(REFRESH_COOKIE_NAME, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+    path: '/api/auth',
+  });
+}
+
+function verifyCookieMutationOrigin(req: express.Request): boolean {
+  if (req.headers['x-requested-with'] === 'StudyStein') return true;
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!expectedHost) return false;
+  try {
+    return new URL(origin).host === expectedHost;
+  } catch {
+    return false;
+  }
 }
 
 function rowProject(id: string) {
@@ -396,6 +468,7 @@ app.get('/api/status', (_req, res) => {
   const sb = supabaseStatus();
   res.json({
     providers: providerStatus(),
+    providerHealth: getProviderHealth(),
     limits: { uploadMb: Number(process.env.MAX_UPLOAD_MB) || 20 },
     local: {
       database: true,
@@ -429,7 +502,7 @@ app.post('/api/simulation/spec', generateLimiter, async (req, res) => {
   } catch (error) {
     void captureServerError(error, { route: '/api/simulation/spec' });
     const message = errorMessage(error);
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: message });
+    res.status(statusForAiError(error)).json({ error: message });
   }
 });
 
@@ -447,7 +520,7 @@ app.post('/api/explorer/spec', generateLimiter, async (req, res) => {
   } catch (error) {
     void captureServerError(error, { route: '/api/explorer/spec' });
     const message = errorMessage(error);
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: message });
+    res.status(statusForAiError(error)).json({ error: message });
   }
 });
 
@@ -456,7 +529,7 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: 'Provide a session, a short request, and valid learning context.' });
   }
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const input = parsed.data;
   try {
     const memory = await loadLearningMemory(input.sessionId, auth?.userId);
@@ -624,6 +697,17 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
             slideCount: intent.parameters.slideCount,
           });
           const projectId = createDraftProject(lessonResult.lesson.title, auth?.userId, 'student');
+          if (auth?.userId) {
+            await supabaseCreateProject({
+              id: projectId,
+              ownerId: auth.userId,
+              workspaceType: 'student',
+              title: lessonResult.lesson.title,
+              subject,
+              grade,
+              prompt: input.message,
+            });
+          }
           db.prepare('UPDATE projects SET title=?,subject=?,grade=?,prompt=?,lesson_json=?,status=?,updated_at=? WHERE id=?').run(
             lessonResult.lesson.title,
             subject,
@@ -634,6 +718,16 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
             nowIso(),
             projectId,
           );
+          if (auth?.userId) {
+            await supabaseUpdateProject(projectId, auth.userId, {
+              title: lessonResult.lesson.title,
+              subject,
+              grade,
+              prompt: input.message,
+              lesson_json: lessonResult.lesson,
+              status: 'ready',
+            });
+          }
           const files = await createExports(projectId, lessonResult.lesson, ['pptx'], auth?.userId);
           const pptx = files.find(file => file.format === 'pptx' && file.status === 'complete');
           if (!pptx?.id) throw new Error(files.find(file => file.format === 'pptx')?.error || 'PowerPoint export did not complete.');
@@ -668,6 +762,17 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
             sourceText: context,
           });
           const projectId = createDraftProject(lessonResult.lesson.title, auth?.userId, 'student');
+          if (auth?.userId) {
+            await supabaseCreateProject({
+              id: projectId,
+              ownerId: auth.userId,
+              workspaceType: 'student',
+              title: lessonResult.lesson.title,
+              subject,
+              grade,
+              prompt: input.message,
+            });
+          }
           db.prepare('UPDATE projects SET title=?,subject=?,grade=?,prompt=?,lesson_json=?,status=?,updated_at=? WHERE id=?').run(
             lessonResult.lesson.title,
             subject,
@@ -678,6 +783,16 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
             nowIso(),
             projectId,
           );
+          if (auth?.userId) {
+            await supabaseUpdateProject(projectId, auth.userId, {
+              title: lessonResult.lesson.title,
+              subject,
+              grade,
+              prompt: input.message,
+              lesson_json: lessonResult.lesson,
+              status: 'ready',
+            });
+          }
           const files = await createExports(projectId, lessonResult.lesson, ['mp4'], auth?.userId);
           const mp4 = files.find(file => file.format === 'mp4' && file.status === 'complete');
           if (!mp4?.id) throw new Error(files.find(file => file.format === 'mp4')?.error || 'MP4 export did not complete.');
@@ -775,24 +890,116 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
   } catch (error) {
     void captureServerError(error, { route: '/api/orchestrate' });
     const message = errorMessage(error);
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: message });
+    res.status(statusForAiError(error)).json({ error: message });
   }
 });
 
 // Authentication (Supabase Auth when configured; honest local-mode status otherwise)
 app.get('/api/auth/status', async (req, res) => {
   const sb = supabaseStatus();
-  const user = await resolveAuthContext(req);
-  res.json({
-    authEnabled: sb.authEnabled,
-    authenticated: Boolean(user),
-    user,
-  });
+  try {
+    const user = await resolveAuthContext(req);
+    res.json({
+      authEnabled: sb.authEnabled,
+      authenticated: Boolean(user),
+      user,
+    });
+  } catch (error) {
+    void captureServerError(error, { route: '/api/auth/status' });
+    res.json({
+      authEnabled: sb.authEnabled,
+      authenticated: false,
+      user: null,
+    });
+  }
 });
+
+app.get('/api/auth/diagnostics', authLimiter, async (_req, res) => {
+  try {
+    const result = await diagnoseSupabaseProfiles();
+    res.json(result);
+  } catch (error) {
+    void captureServerError(error, { route: '/api/auth/diagnostics' });
+    res.status(500).json({ serviceKeyConfigured: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY), serviceKeyLooksLikeAnonKey: false, status: 'error', hint: 'Diagnostics check failed.' });
+  }
+});
+
+function resolveEmailRedirectUrl(req: express.Request): string | undefined {
+  const configured = (process.env.APP_ORIGIN || '').trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.origin;
+    } catch {
+      // Ignore malformed APP_ORIGIN
+    }
+  }
+  const origin = req.headers.origin;
+  const host = req.get('host');
+  if (origin && host) {
+    try {
+      const parsed = new URL(origin);
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.host === host) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed Origin
+    }
+  }
+  return undefined;
+}
+
+function mapSupabaseAuthError(rawMessage: string, fallbackStatus = 400): {
+  status: number;
+  code: string;
+  error: string;
+} {
+  const message = rawMessage.trim();
+  if (/email not confirmed|not confirmed/i.test(message)) {
+    return {
+      status: 403,
+      code: 'email_not_confirmed',
+      error: 'This email address has not been confirmed yet. Check your inbox (and spam), click "Resend verification email" below, or disable "Confirm email" in Supabase Auth settings for free-tier testing.',
+    };
+  }
+  if (/rate limit|over_email_send_rate_limit|too many requests|email rate/i.test(message)) {
+    return {
+      status: 429,
+      code: 'rate_limited',
+      error: 'Supabase email rate limit reached (the free tier sends ~2 confirmation emails per hour). Wait a while, connect custom SMTP (like Resend), or turn off "Confirm email" in Supabase Dashboard > Authentication > Email.',
+    };
+  }
+  if (/already registered|already exists|duplicate/i.test(message)) {
+    return {
+      status: 409,
+      code: 'duplicate_email',
+      error: 'An account with this email already exists. Please sign in instead.',
+    };
+  }
+  if (/invalid login credentials/i.test(message)) {
+    return {
+      status: 401,
+      code: 'invalid_credentials',
+      error: 'Email or password is incorrect. Double-check your details or switch to "Need an account?" to sign up.',
+    };
+  }
+  if (/signups? not allowed|signup.*disabled/i.test(message)) {
+    return {
+      status: 403,
+      code: 'signups_disabled',
+      error: 'New sign-ups are currently disabled in Supabase Authentication settings.',
+    };
+  }
+  return {
+    status: fallbackStatus,
+    code: 'auth_error',
+    error: message || 'Authentication failed.',
+  };
+}
 
 app.post('/api/auth/signup', authLimiter, async (req, res) => {
   const body = z.object({
-    email: z.string().email(),
+    email: z.string().trim().toLowerCase().email(),
     password: z.string().min(8).max(128),
     displayName: z.string().trim().min(1).max(80).optional(),
     role: z.enum(['student', 'teacher']).default('student'),
@@ -813,44 +1020,213 @@ app.post('/api/auth/signup', authLimiter, async (req, res) => {
   const admin = getSupabaseAdmin();
   if (!admin) return res.status(503).json({ error: 'Supabase server credentials are required to create an account profile.' });
 
-  const { data, error } = await anon.auth.signUp({
-    email: body.data.email,
-    password: body.data.password,
-  });
-  if (error) return res.status(400).json({ error: error.message });
-
-  if (admin && data.user) {
-    const { error: profileError } = await admin.from('profiles').upsert({
-      id: data.user.id,
+  const emailRedirectTo = resolveEmailRedirectUrl(req);
+  try {
+    const signUpOptions: { emailRedirectTo?: string; data?: { display_name: string } } = {};
+    if (emailRedirectTo) signUpOptions.emailRedirectTo = emailRedirectTo;
+    if (body.data.displayName) signUpOptions.data = { display_name: body.data.displayName };
+    const { data, error } = await anon.auth.signUp({
       email: body.data.email,
-      display_name: body.data.displayName || '',
-      role: body.data.role,
-    }, { onConflict: 'id', ignoreDuplicates: true });
-    if (profileError) return res.status(502).json({ error: 'Account created, but its profile could not be saved. Contact the StudyStein owner.' });
-  }
-
-  let savedRole: 'student' | 'teacher' | 'admin' = 'student';
-  if (data.user) {
-    const { data: profile, error: profileReadError } = await admin
-      .from('profiles')
-      .select('role')
-      .eq('id', data.user.id)
-      .maybeSingle();
-    if (profileReadError || !profile || !['student', 'teacher', 'admin'].includes(profile.role)) {
-      return res.status(502).json({ error: 'Account created, but its role could not be verified. Contact the StudyStein owner.' });
+      password: body.data.password,
+      ...(Object.keys(signUpOptions).length ? { options: signUpOptions } : {}),
+    });
+    if (error) {
+      const mapped = mapSupabaseAuthError(error.message, 400);
+      return res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
     }
-    savedRole = profile.role;
+
+    // Supabase returns a user with empty identities when email confirmation is on and the email already exists.
+    if (data.user && Array.isArray((data.user as { identities?: unknown[] }).identities) && (data.user as { identities?: unknown[] }).identities!.length === 0) {
+      return res.status(409).json({
+        error: 'An account with this email already exists. Please sign in instead (or resend verification if you never confirmed it).',
+        code: 'duplicate_email',
+      });
+    }
+
+    if (admin && data.user) {
+      let { error: profileError } = await admin.from('profiles').upsert({
+        id: data.user.id,
+        email: body.data.email,
+        display_name: body.data.displayName || '',
+        role: body.data.role,
+      }, { onConflict: 'id', ignoreDuplicates: true });
+
+      // Compatibility fallback if an older Supabase profiles table doesn't yet have display_name
+      if (profileError && (profileError.code === '42703' || profileError.code === 'PGRST204') && /display_name/i.test(String(profileError.message || ''))) {
+        const retry = await admin.from('profiles').upsert({
+          id: data.user.id,
+          email: body.data.email,
+          role: body.data.role,
+        }, { onConflict: 'id', ignoreDuplicates: true });
+        profileError = retry.error;
+      }
+
+      if (profileError) {
+        console.error('[StudyStein Auth] profile upsert failed during signup:', {
+          code: profileError.code,
+          message: profileError.message,
+        });
+        const formatted = formatProfileDbError(profileError, 'signup');
+        return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+      }
+
+      // If the auth.users trigger (migration 006) pre-inserted role='student', promote ONLY after
+      // server-side teacherCodeMatches validation succeeded above (never downgrading an admin).
+      if (body.data.role === 'teacher') {
+        const { error: promoteError } = await admin
+          .from('profiles')
+          .update({ role: 'teacher' })
+          .eq('id', data.user.id)
+          .eq('role', 'student');
+        if (promoteError) {
+          console.error('[StudyStein Auth] teacher role promotion failed during signup:', {
+            code: promoteError.code,
+            message: promoteError.message,
+          });
+          const formatted = formatProfileDbError(promoteError, 'signup');
+          return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+        }
+      }
+    }
+
+    let savedRole: 'student' | 'teacher' | 'admin' = 'student';
+    if (data.user) {
+      const { data: profile, error: profileReadError } = await admin
+        .from('profiles')
+        .select('role')
+        .eq('id', data.user.id)
+        .maybeSingle();
+      if (profileReadError || !profile || !['student', 'teacher', 'admin'].includes(profile.role)) {
+        if (profileReadError) {
+          console.error('[StudyStein Auth] profile read failed during signup:', {
+            code: profileReadError.code,
+            message: profileReadError.message,
+          });
+          const formatted = formatProfileDbError(profileReadError, 'signup');
+          return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+        }
+        return res.status(502).json({ error: 'Account created, but its role could not be verified. Contact the StudyStein owner.' });
+      }
+      savedRole = profile.role;
+    }
+    if (data.session?.refresh_token) {
+      setRefreshCookie(req, res, data.session.refresh_token);
+    }
+    res.status(201).json({
+      user: data.user ? { userId: data.user.id, email: (data.user.email || body.data.email).toLowerCase(), role: savedRole } : null,
+      accessToken: data.session?.access_token || null,
+      needsEmailVerification: !data.session,
+    });
+  } catch (error) {
+    void captureServerError(error, { route: '/api/auth/signup' });
+    res.status(502).json({ error: 'Sign-up could not be completed right now. Please try again.' });
   }
-  res.status(201).json({
-    user: data.user ? { userId: data.user.id, email: data.user.email, role: savedRole } : null,
-    accessToken: data.session?.access_token || null,
-    needsEmailVerification: !data.session,
+});
+
+app.post('/api/auth/resend-confirmation', authLimiter, async (req, res) => {
+  const body = z.object({
+    email: z.string().trim().toLowerCase().email(),
+  }).safeParse(req.body);
+  if (!body.success) return res.status(400).json({ error: 'Enter a valid email address.' });
+
+  const anon = getSupabaseAnon();
+  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+
+  const emailRedirectTo = resolveEmailRedirectUrl(req);
+  try {
+    const { error } = await anon.auth.resend({
+      type: 'signup',
+      email: body.data.email,
+      ...(emailRedirectTo ? { options: { emailRedirectTo } } : {}),
+    });
+    if (error) {
+      const mapped = mapSupabaseAuthError(error.message, 400);
+      if (mapped.code === 'rate_limited') {
+        return res.status(429).json({ error: mapped.error, code: mapped.code });
+      }
+    }
+  } catch (error) {
+    void captureServerError(error, { route: '/api/auth/resend-confirmation' });
+  }
+  res.json({
+    ok: true,
+    message: 'If an unconfirmed account exists for this email, a new verification link has been sent. If it does not arrive on Supabase free tier, configure custom SMTP (such as Resend) in Supabase Auth.',
   });
+});
+
+app.post('/api/auth/session', authLimiter, async (req, res) => {
+  if (!verifyCookieMutationOrigin(req)) {
+    return res.status(403).json({ error: 'Session verification rejected due to origin mismatch.' });
+  }
+  const body = z.object({
+    accessToken: z.string().trim().min(10).max(4096),
+    refreshToken: z.string().trim().min(10).max(4096).optional(),
+  }).safeParse(req.body);
+  if (!body.success) return res.status(400).json({ error: 'Invalid confirmation token.' });
+
+  const client = getSupabaseAdmin() || getSupabaseAnon();
+  if (!client) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+
+  try {
+    const { data, error } = await client.auth.getUser(body.data.accessToken);
+    if (error || !data.user) {
+      return res.status(401).json({ error: 'Verification link is invalid or expired. Please request a new link or sign in.' });
+    }
+
+    let role: 'student' | 'teacher' | 'admin' = 'student';
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { data: profile, error: profileError } = await admin.from('profiles').select('role').eq('id', data.user.id).maybeSingle();
+      if (profileError) {
+        const formatted = formatProfileDbError(profileError, 'session');
+        return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+      }
+      if (!profile) {
+        let { error: upsertError } = await admin.from('profiles').upsert({
+          id: data.user.id,
+          email: (data.user.email || '').toLowerCase(),
+          display_name: '',
+          role: 'student',
+        }, { onConflict: 'id', ignoreDuplicates: true });
+        if (upsertError && (upsertError.code === '42703' || upsertError.code === 'PGRST204') && /display_name/i.test(String(upsertError.message || ''))) {
+          const retry = await admin.from('profiles').upsert({
+            id: data.user.id,
+            email: (data.user.email || '').toLowerCase(),
+            role: 'student',
+          }, { onConflict: 'id', ignoreDuplicates: true });
+          upsertError = retry.error;
+        }
+        if (upsertError) {
+          const formatted = formatProfileDbError(upsertError, 'session');
+          return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+        }
+        const { data: reread, error: rereadError } = await admin.from('profiles').select('role').eq('id', data.user.id).maybeSingle();
+        if (rereadError) {
+          const formatted = formatProfileDbError(rereadError, 'session');
+          return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+        }
+        if (reread?.role === 'teacher' || reread?.role === 'admin') role = reread.role;
+      } else if (profile.role === 'teacher' || profile.role === 'admin') {
+        role = profile.role;
+      }
+    }
+
+    if (body.data.refreshToken) {
+      setRefreshCookie(req, res, body.data.refreshToken);
+    }
+    res.json({
+      accessToken: body.data.accessToken,
+      user: { userId: data.user.id, email: (data.user.email || '').toLowerCase(), role },
+    });
+  } catch (error) {
+    void captureServerError(error, { route: '/api/auth/session' });
+    res.status(502).json({ error: 'Could not verify this session right now. Please try signing in again.' });
+  }
 });
 
 app.post('/api/auth/signin', authLimiter, async (req, res) => {
   const body = z.object({
-    email: z.string().email(),
+    email: z.string().trim().toLowerCase().email(),
     password: z.string().min(1).max(128),
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Provide email and password.' });
@@ -858,25 +1234,120 @@ app.post('/api/auth/signin', authLimiter, async (req, res) => {
   const anon = getSupabaseAnon();
   if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
 
-  const { data, error } = await anon.auth.signInWithPassword({
-    email: body.data.email,
-    password: body.data.password,
-  });
-  if (error || !data.session || !data.user) {
-    return res.status(401).json({ error: error?.message || 'Invalid credentials.' });
-  }
+  try {
+    const { data, error } = await anon.auth.signInWithPassword({
+      email: body.data.email,
+      password: body.data.password,
+    });
+    if (error || !data.session || !data.user) {
+      const mapped = mapSupabaseAuthError(error?.message || 'Invalid credentials.', 401);
+      return res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
+    }
 
-  let role: 'student' | 'teacher' | 'admin' = 'student';
-  const admin = getSupabaseAdmin();
-  if (admin) {
-    const { data: profile } = await admin.from('profiles').select('role').eq('id', data.user.id).maybeSingle();
-    if (profile?.role === 'teacher' || profile?.role === 'admin') role = profile.role;
-  }
+    let role: 'student' | 'teacher' | 'admin' = 'student';
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { data: profile, error: profileError } = await admin.from('profiles').select('role').eq('id', data.user.id).maybeSingle();
+      if (profileError) {
+        console.error('[StudyStein Auth] profile read failed during signin:', {
+          code: profileError.code,
+          message: profileError.message,
+        });
+        const formatted = formatProfileDbError(profileError, 'signin');
+        return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+      }
+      if (!profile) {
+        let { error: upsertError } = await admin.from('profiles').upsert({
+          id: data.user.id,
+          email: (data.user.email || body.data.email).toLowerCase(),
+          display_name: '',
+          role: 'student',
+        }, { onConflict: 'id', ignoreDuplicates: true });
+        if (upsertError && (upsertError.code === '42703' || upsertError.code === 'PGRST204') && /display_name/i.test(String(upsertError.message || ''))) {
+          const retry = await admin.from('profiles').upsert({
+            id: data.user.id,
+            email: (data.user.email || body.data.email).toLowerCase(),
+            role: 'student',
+          }, { onConflict: 'id', ignoreDuplicates: true });
+          upsertError = retry.error;
+        }
+        if (upsertError) {
+          console.error('[StudyStein Auth] profile upsert failed during signin:', {
+            code: upsertError.code,
+            message: upsertError.message,
+          });
+          const formatted = formatProfileDbError(upsertError, 'signin');
+          return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+        }
+        const { data: reread, error: rereadError } = await admin.from('profiles').select('role').eq('id', data.user.id).maybeSingle();
+        if (rereadError) {
+          const formatted = formatProfileDbError(rereadError, 'signin');
+          return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+        }
+        if (reread?.role === 'teacher' || reread?.role === 'admin') role = reread.role;
+      } else if (profile.role === 'teacher' || profile.role === 'admin') {
+        role = profile.role;
+      }
+    }
 
-  res.json({
-    accessToken: data.session.access_token,
-    user: { userId: data.user.id, email: data.user.email || '', role },
-  });
+    if (data.session.refresh_token) {
+      setRefreshCookie(req, res, data.session.refresh_token);
+    }
+
+    res.json({
+      accessToken: data.session.access_token,
+      user: { userId: data.user.id, email: (data.user.email || '').toLowerCase(), role },
+    });
+  } catch (error) {
+    void captureServerError(error, { route: '/api/auth/signin' });
+    res.status(502).json({ error: 'Sign-in could not be completed right now. Please try again.' });
+  }
+});
+
+app.post('/api/auth/refresh', authLimiter, async (req, res) => {
+  if (!verifyCookieMutationOrigin(req)) {
+    return res.status(403).json({ error: 'Session refresh rejected due to origin mismatch.' });
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const refreshToken = cookies[REFRESH_COOKIE_NAME];
+  if (!refreshToken) return res.status(401).json({ error: 'No active session.' });
+  const anon = getSupabaseAnon();
+  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+  try {
+    const { data, error } = await anon.auth.refreshSession({ refresh_token: refreshToken });
+    if (error || !data.session || !data.user) {
+      clearRefreshCookie(req, res);
+      return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    }
+    let role: 'student' | 'teacher' | 'admin' = 'student';
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { data: profile, error: profileError } = await admin.from('profiles').select('role').eq('id', data.user.id).maybeSingle();
+      if (profileError) {
+        const formatted = formatProfileDbError(profileError, 'session');
+        return res.status(formatted.status).json({ error: formatted.error, code: formatted.code });
+      }
+      if (profile?.role === 'teacher' || profile?.role === 'admin') role = profile.role;
+    }
+    if (data.session.refresh_token) {
+      setRefreshCookie(req, res, data.session.refresh_token);
+    }
+    res.json({
+      accessToken: data.session.access_token,
+      user: { userId: data.user.id, email: (data.user.email || '').toLowerCase(), role },
+    });
+  } catch (error) {
+    void captureServerError(error, { route: '/api/auth/refresh' });
+    res.status(502).json({ error: 'Session refresh failed. Please sign in again.' });
+  }
+});
+
+app.post('/api/auth/signout', (req, res) => {
+  if (!verifyCookieMutationOrigin(req)) {
+    return res.status(403).json({ error: 'Sign-out rejected due to origin mismatch.' });
+  }
+  clearRefreshCookie(req, res);
+  res.json({ ok: true });
 });
 
 app.use('/api/materials', requireAnyUser);
@@ -898,7 +1369,7 @@ app.use('/api/share', requireTeacher);
 
 // Material upload & heading extraction
 app.post('/api/materials/upload', upload.array('files', 10), async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const files = (req.files || []) as Express.Multer.File[];
   if (!files.length) return res.status(400).json({ error: 'Choose at least one supported file.' });
 
@@ -994,7 +1465,12 @@ app.post('/api/materials/upload', upload.array('files', 10), async (req, res) =>
     }
   } catch (error) {
     for (const file of files) fs.rmSync(file.path, { force: true });
-    if (createdDraft) db.prepare('DELETE FROM projects WHERE id=?').run(createdDraft);
+    if (createdDraft) {
+      db.prepare('DELETE FROM projects WHERE id=?').run(createdDraft);
+      if (auth?.userId) {
+        await supabaseDeleteProject(createdDraft, auth.userId).catch(() => {});
+      }
+    }
     return res.status(422).json({ error: errorMessage(error) });
   }
 
@@ -1014,14 +1490,13 @@ app.post('/api/materials/upload', upload.array('files', 10), async (req, res) =>
 });
 
 app.delete('/api/materials/:id', async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   if (auth?.userId) {
     try {
       const deleted = await supabaseDeleteMaterial(req.params.id, auth.userId);
-      if (deleted) {
-        res.json({ ok: true });
-        return;
-      }
+      if (!deleted) return res.status(404).json({ error: 'Material not found.' });
+      res.json({ ok: true });
+      return;
     } catch (error) {
       return res.status(502).json({ error: errorMessage(error) });
     }
@@ -1041,7 +1516,7 @@ app.delete('/api/materials/:id', async (req, res) => {
 
 // Teacher/Shared lesson generation + exports
 app.post('/api/generate', generateLimiter, async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Check the lesson details and choose at least one output.', details: parsed.error.flatten() });
   const input = parsed.data;
@@ -1109,9 +1584,16 @@ app.post('/api/generate', generateLimiter, async (req, res) => {
       });
     }
     const files = await createExports(id, generated.lesson, input.outputs, auth?.userId);
-    const materialSummary = input.materialIds.length
-      ? db.prepare(`SELECT id,original_name,extraction_method,page_count FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds)
-      : [];
+    const materialSummary = auth?.userId
+      ? materialRows.map(item => ({
+          id: item.id,
+          original_name: item.original_name,
+          extraction_method: (item as { extraction_method?: string }).extraction_method || 'supabase',
+          page_count: item.page_count,
+        }))
+      : input.materialIds.length
+        ? db.prepare(`SELECT id,original_name,extraction_method,page_count FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds)
+        : [];
     res.status(201).json({
       project: { id, title: generated.lesson.title, grade: input.grade || '', subject: input.subject || '', status: 'ready', updatedAt: now },
       lesson: generated.lesson,
@@ -1122,12 +1604,12 @@ app.post('/api/generate', generateLimiter, async (req, res) => {
   } catch (error) {
     void captureServerError(error, { route: '/api/generate' });
     const message = errorMessage(error);
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: message });
+    res.status(statusForAiError(error)).json({ error: message });
   }
 });
 
 app.get('/api/projects', async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   if (auth?.userId) {
     try {
       const projects = await supabaseListProjects(auth.userId);
@@ -1152,7 +1634,7 @@ app.get('/api/projects', async (req, res) => {
 });
 
 app.get('/api/projects/:id', async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   if (auth?.userId) {
     try {
       const project = await supabaseGetProject(req.params.id, auth.userId);
@@ -1200,38 +1682,55 @@ app.get('/api/projects/:id', async (req, res) => {
 });
 
 app.put('/api/projects/:id/lesson', requireTeacher, async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const projectId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
-  if (auth?.userId) {
-    const project = await supabaseGetProject(projectId, auth.userId);
-    if (!project) return res.status(404).json({ error: 'Project not found.' });
-  } else {
-  const project = rowProject(projectId);
-  if (!project || !(await assertProjectOwnership(projectId, auth?.userId))) {
-    return res.status(404).json({ error: 'Project not found.' });
+  try {
+    if (auth?.userId) {
+      const project = await supabaseGetProject(projectId, auth.userId);
+      if (!project) return res.status(404).json({ error: 'Project not found.' });
+    } else {
+      const project = rowProject(projectId);
+      if (!project || !(await assertProjectOwnership(projectId, auth?.userId))) {
+        return res.status(404).json({ error: 'Project not found.' });
+      }
+    }
+    const parsed = LessonSchema.safeParse(req.body.lesson);
+    if (!parsed.success) return res.status(400).json({ error: 'Lesson structure is invalid.', details: parsed.error.flatten() });
+    db.prepare('UPDATE projects SET title=?,lesson_json=?,updated_at=? WHERE id=?').run(parsed.data.title, JSON.stringify(parsed.data), nowIso(), projectId);
+    if (auth?.userId) {
+      await supabaseUpdateProject(projectId, auth.userId, { title: parsed.data.title, lesson_json: parsed.data });
+    }
+    res.json({ ok: true, lesson: parsed.data });
+  } catch (error) {
+    return res.status(502).json({ error: errorMessage(error) });
   }
-  }
-  const parsed = LessonSchema.safeParse(req.body.lesson);
-  if (!parsed.success) return res.status(400).json({ error: 'Lesson structure is invalid.', details: parsed.error.flatten() });
-  db.prepare('UPDATE projects SET title=?,lesson_json=?,updated_at=? WHERE id=?').run(parsed.data.title, JSON.stringify(parsed.data), nowIso(), projectId);
-  if (auth?.userId) {
-    await supabaseUpdateProject(projectId, auth.userId, { title: parsed.data.title, lesson_json: parsed.data });
-  }
-  res.json({ ok: true, lesson: parsed.data });
 });
 
 app.post('/api/projects/:id/exports', requireTeacher, async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const projectId = Array.isArray(req.params.id) ? req.params.id[0] || '' : req.params.id;
-  const project = rowProject(projectId);
-  if (!project || !(await assertProjectOwnership(projectId, auth?.userId))) {
-    return res.status(404).json({ error: 'Project not found.' });
+  let lessonJsonRaw: unknown = null;
+  try {
+    if (auth?.userId) {
+      const project = await supabaseGetProject(projectId, auth.userId);
+      if (!project) return res.status(404).json({ error: 'Project not found.' });
+      lessonJsonRaw = project.lesson_json;
+    } else {
+      const project = rowProject(projectId);
+      if (!project || !(await assertProjectOwnership(projectId, auth?.userId))) {
+        return res.status(404).json({ error: 'Project not found.' });
+      }
+      lessonJsonRaw = project.lesson_json;
+    }
+  } catch (error) {
+    return res.status(502).json({ error: errorMessage(error) });
   }
-  if (!project.lesson_json) return res.status(409).json({ error: 'Generate lesson content before exporting.' });
+  if (!lessonJsonRaw) return res.status(409).json({ error: 'Generate lesson content before exporting.' });
   const formats = z.array(z.enum(outputFormats)).min(1).max(6).safeParse(req.body.formats);
   if (!formats.success) return res.status(400).json({ error: 'Select one or more supported export formats.' });
   try {
-    const files = await createExports(projectId, LessonSchema.parse(JSON.parse(String(project.lesson_json))), formats.data, auth?.userId);
+    const parsedLesson = LessonSchema.parse(typeof lessonJsonRaw === 'string' ? JSON.parse(lessonJsonRaw) : lessonJsonRaw);
+    const files = await createExports(projectId, parsedLesson, formats.data, auth?.userId);
     res.json({ exports: files });
   } catch (error) {
     res.status(422).json({ error: errorMessage(error) });
@@ -1239,7 +1738,7 @@ app.post('/api/projects/:id/exports', requireTeacher, async (req, res) => {
 });
 
 app.get('/api/exports', async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   if (auth?.userId) {
     try {
       res.json({ exports: await supabaseListExports(auth.userId) });
@@ -1252,15 +1751,22 @@ app.get('/api/exports', async (req, res) => {
 });
 
 app.get('/api/exports/:id/download', async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   if (auth?.userId) {
     try {
       const durable = await supabaseGetExport(req.params.id, auth.userId);
       if (!durable || durable.status !== 'complete') return res.status(404).json({ error: 'Completed export not found.' });
+      const safeFileName = String(durable.file_name || `export.${durable.format}`).replace(/[\r\n"]/g, '_');
       if (durable.storage_path) {
         const [bucket, ...rest] = String(durable.storage_path).split('/');
-        const signedUrl = await createSupabaseDownloadUrl(bucket, rest.join('/'));
-        if (signedUrl) return res.redirect(signedUrl);
+        const bytes = await downloadFromSupabaseStorage(bucket, rest.join('/'));
+        if (bytes) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+          res.type(formatMime[String(durable.format)] || 'application/octet-stream');
+          return res.send(bytes);
+        }
       }
       const resolved = path.resolve(String(durable.file_path));
       if (!resolved.startsWith(path.resolve(exportDir) + path.sep)) return res.status(403).json({ error: 'Export path is not permitted.' });
@@ -1268,7 +1774,7 @@ app.get('/api/exports/:id/download', async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.type(formatMime[String(durable.format)] || 'application/octet-stream');
-      return res.download(resolved, String(durable.file_name));
+      return res.download(resolved, safeFileName);
     } catch (error) {
       return res.status(error instanceof Error && 'code' in error ? 404 : 502).json({ error: 'Completed export is no longer available.' });
     }
@@ -1291,6 +1797,14 @@ app.get('/api/exports/:id/download', async (req, res) => {
   } catch {
     if (exportRow?.storage_path) {
       const [bucket, ...rest] = exportRow.storage_path.split('/');
+      const bytes = await downloadFromSupabaseStorage(bucket, rest.join('/'));
+      if (bytes) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Disposition', `attachment; filename="${item.file_name.replace(/[\r\n"]/g, '_')}"`);
+        res.type(formatMime[item.format] || 'application/octet-stream');
+        return res.send(bytes);
+      }
       const signedUrl = await createSupabaseDownloadUrl(bucket, rest.join('/'));
       if (signedUrl) return res.redirect(signedUrl);
     }
@@ -1300,7 +1814,7 @@ app.get('/api/exports/:id/download', async (req, res) => {
 
 // Student Smart Notes + Series Notes + Mind Map
 app.post('/api/student/notes', generateLimiter, async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const body = z.object({
     topic: z.string().max(160).optional(),
     subject: z.string().max(100).optional(),
@@ -1316,18 +1830,23 @@ app.post('/api/student/notes', generateLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Enter a topic, upload textbook material, or paste notes.' });
   }
 
-  for (const id of input.materialIds) {
-    const material = getMaterialRow(id);
-    if (!material || material.owner_id !== auth?.userId) {
-      return res.status(404).json({ error: 'One or more selected materials are unavailable.' });
+  let materialRows: Array<{ id: string; original_name: string; extracted_text: string }> = [];
+  if (input.materialIds.length) {
+    if (auth?.userId) {
+      materialRows = await supabaseGetMaterials(input.materialIds, auth.userId);
+      if (materialRows.length !== input.materialIds.length) {
+        return res.status(404).json({ error: 'One or more selected materials are unavailable.' });
+      }
+    } else {
+      for (const id of input.materialIds) {
+        const material = getMaterialRow(id);
+        if (!material || material.owner_id !== auth?.userId) {
+          return res.status(404).json({ error: 'One or more selected materials are unavailable.' });
+        }
+      }
+      materialRows = db.prepare(`SELECT id,original_name,extracted_text FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; original_name: string; extracted_text: string }>;
     }
   }
-
-  const materialRows = input.materialIds.length
-    ? (auth?.userId
-      ? await supabaseGetMaterials(input.materialIds, auth.userId)
-      : db.prepare(`SELECT id,original_name,extracted_text FROM materials WHERE id IN (${input.materialIds.map(() => '?').join(',')})`).all(...input.materialIds) as Array<{ id: string; original_name: string; extracted_text: string }>)
-    : [];
   const sourceText = [input.pastedText || '', ...materialRows.map(m => `[Source: ${m.original_name}]\n${m.extracted_text}`)].filter(Boolean).join('\n\n');
 
   try {
@@ -1343,7 +1862,7 @@ app.post('/api/student/notes', generateLimiter, async (req, res) => {
   } catch (error) {
     void captureServerError(error, { route: '/api/student/notes' });
     const msg = errorMessage(error);
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: msg });
+    res.status(statusForAiError(error)).json({ error: msg });
   }
 });
 
@@ -1379,13 +1898,13 @@ app.post('/api/student/problem-visualization', generateLimiter, async (req, res)
     res.json(result);
   } catch (error) {
     void captureServerError(error, { route: '/api/student/problem-visualization' });
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
+    res.status(statusForAiError(error)).json({ error: errorMessage(error) });
   }
 });
 
 // Student Blurting (Active Recall Evaluation)
 app.post('/api/student/blurting', generateLimiter, async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const admin = auth?.userId ? getSupabaseAdmin() : null;
   const body = z.object({
     topic: z.string().trim().min(2).max(180),
@@ -1406,25 +1925,27 @@ app.post('/api/student/blurting', generateLimiter, async (req, res) => {
         evaluation_json: result.evaluation,
       });
       if (error) return res.status(502).json({ error: 'The evaluation was generated but could not be saved to your progress record.' });
+    } else {
+      blurtingSessionsStore.push({
+        id: randomUUID(),
+        userId: auth?.userId,
+        topic: body.data.topic,
+        coverageScore: result.evaluation.coverageScore,
+        summary: result.evaluation.conceptualSummary,
+        createdAt: nowIso(),
+      });
+      if (blurtingSessionsStore.length > 500) blurtingSessionsStore.splice(0, blurtingSessionsStore.length - 500);
     }
-    blurtingSessionsStore.push({
-      id: randomUUID(),
-      userId: auth?.userId,
-      topic: body.data.topic,
-      coverageScore: result.evaluation.coverageScore,
-      summary: result.evaluation.conceptualSummary,
-      createdAt: nowIso(),
-    });
     res.json(result);
   } catch (error) {
     void captureServerError(error, { route: '/api/student/blurting' });
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
+    res.status(statusForAiError(error)).json({ error: errorMessage(error) });
   }
 });
 
 // Student Quiz — CRITICAL RULE: No user-selectable difficulty allowed!
 app.post('/api/student/quiz', generateLimiter, async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   if ('difficulty' in (req.body || {}) || 'intensity' in (req.body || {})) {
     return res.status(400).json({ error: 'Student quiz difficulty is selected automatically by StudyStein.' });
   }
@@ -1502,12 +2023,12 @@ app.post('/api/student/quiz', generateLimiter, async (req, res) => {
     });
   } catch (error) {
     void captureServerError(error, { route: '/api/student/quiz' });
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
+    res.status(statusForAiError(error)).json({ error: errorMessage(error) });
   }
 });
 
 app.post('/api/student/quiz/grade', async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const body = z.object({
     quizId: z.string().uuid(),
     answers: z.record(z.string(), z.number().int().min(0).max(3)),
@@ -1637,13 +2158,14 @@ app.post('/api/student/quiz/grade', async (req, res) => {
     if (deleteError) return res.status(502).json({ error: 'Your score was saved, but the quiz session could not be closed. Contact support before retrying.' });
   } else {
     consumeStudentQuizSession(body.data.quizId);
+    quizAttemptsStore.push(attempt);
+    if (quizAttemptsStore.length > 500) quizAttemptsStore.splice(0, quizAttemptsStore.length - 500);
   }
-  quizAttemptsStore.push(attempt);
   res.json(gradeResult);
 });
 
 app.get('/api/student/progress', async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const ownerId = auth?.userId;
   const admin = ownerId ? getSupabaseAdmin() : null;
   if (ownerId && !admin && (isVercel || process.env.NODE_ENV === 'production')) {
@@ -1729,7 +2251,7 @@ app.post('/api/teacher/quiz', generateLimiter, async (req, res) => {
     res.json(result);
   } catch (error) {
     void captureServerError(error, { route: '/api/teacher/quiz' });
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
+    res.status(statusForAiError(error)).json({ error: errorMessage(error) });
   }
 });
 
@@ -1763,7 +2285,7 @@ app.post('/api/animation/plan', generateLimiter, async (req, res) => {
     res.json(result);
   } catch (error) {
     void captureServerError(error, { route: '/api/animation/plan' });
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
+    res.status(statusForAiError(error)).json({ error: errorMessage(error) });
   }
 });
 
@@ -1779,13 +2301,13 @@ app.post('/api/diagrams/generate', generateLimiter, async (req, res) => {
     res.json(result);
   } catch (error) {
     void captureServerError(error, { route: '/api/diagrams/generate' });
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: errorMessage(error) });
+    res.status(statusForAiError(error)).json({ error: errorMessage(error) });
   }
 });
 
 // Doubt Session & AI Tutor
 app.post('/api/tutor', async (req, res) => {
-  const auth = await resolveAuthContext(req);
+  const auth = await getRequestAuth(req);
   const body = z.object({
     projectId: z.string().uuid().optional(),
     topic: z.string().max(160).optional(),
@@ -1812,7 +2334,9 @@ app.post('/api/tutor', async (req, res) => {
       }));
     } else {
       project = rowProject(body.data.projectId);
-      if (!project) return res.status(404).json({ error: 'Project not found.' });
+      if (!project || !(await assertProjectOwnership(body.data.projectId, auth?.userId))) {
+        return res.status(404).json({ error: 'Project not found.' });
+      }
       sources = db.prepare('SELECT original_name,extracted_text FROM materials WHERE project_id=?').all(body.data.projectId) as Array<{ original_name: string; extracted_text: string }>;
     }
     const lesson = project.lesson_json ? (typeof project.lesson_json === 'string'
@@ -1834,7 +2358,7 @@ app.post('/api/tutor', async (req, res) => {
   } catch (error) {
     void captureServerError(error, { route: '/api/tutor' });
     const message = errorMessage(error);
-    res.status(isProviderConfigurationError(error) ? 503 : 502).json({ error: message });
+    res.status(statusForAiError(error)).json({ error: message });
   }
 });
 

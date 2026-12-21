@@ -28,6 +28,9 @@ import { OrchestrationIntentSchema, redactPersonalData, type OrchestrationIntent
 const timeoutMs = 55_000;
 const abortSignal = () => AbortSignal.timeout(timeoutMs);
 
+export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
+export const DEFAULT_MISTRAL_MODEL = 'mistral-small-latest';
+
 const defaultOrder = 'gemini,groq,openrouter,mistral,nvidia,huggingface,cohere';
 const providerOrder = () =>
   (process.env.AI_PROVIDER_ORDER || defaultOrder)
@@ -48,20 +51,290 @@ function isProviderConfigured(name: string): boolean {
   return false;
 }
 
-class ProviderHttpError extends Error {
+export type ProviderErrorCategory =
+  | 'auth'
+  | 'rate_limit'
+  | 'timeout'
+  | 'bad_request'
+  | 'not_found'
+  | 'upstream'
+  | 'validation';
+
+export class ProviderHttpError extends Error {
   status: number;
-  category: 'auth' | 'rate_limit' | 'timeout' | 'upstream' | 'validation';
-  constructor(message: string, status: number, category: 'auth' | 'rate_limit' | 'timeout' | 'upstream' | 'validation') {
-    super(message);
+  category: ProviderErrorCategory;
+  retryAfterMs?: number;
+  provider?: string;
+  constructor(
+    message: string,
+    status: number,
+    category: ProviderErrorCategory,
+    options?: { retryAfterMs?: number; provider?: string },
+  ) {
+    super(scrubSecretText(message));
     this.status = status;
     this.category = category;
+    this.retryAfterMs = options?.retryAfterMs;
+    this.provider = options?.provider;
   }
 }
 
-function classifyStatus(status: number): 'auth' | 'rate_limit' | 'upstream' {
+export class ProviderExhaustedError extends Error {
+  httpStatus: number;
+  failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }>;
+  constructor(
+    message: string,
+    failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }>,
+    httpStatus = 502,
+  ) {
+    super(scrubSecretText(message));
+    this.name = 'ProviderExhaustedError';
+    this.failures = failures;
+    this.httpStatus = httpStatus;
+  }
+}
+
+interface ProviderHealthRecord {
+  totalRequests: number;
+  totalFailures: number;
+  consecutiveFailures: number;
+  lastStatus: number | null;
+  lastErrorCategory: ProviderErrorCategory | null;
+  lastLatencyMs: number | null;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  cooldownUntil: number;
+  lastPromptTokens?: number;
+  lastCompletionTokens?: number;
+}
+
+const providerHealthMap = new Map<string, ProviderHealthRecord>();
+
+function scrubSecretText(text: string): string {
+  return text
+    .replace(/(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}|hf_[0-9A-Za-z_-]{20,}|nvapi-[0-9A-Za-z_-]{20,}|re_[0-9A-Za-z_-]{20,}|sb_secret_[0-9A-Za-z_-]+|eyJ[0-9A-Za-z_.-]{20,})/g, '[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]')
+    .replace(/([?&](?:key|api_key|token|access_token)=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+function getOrCreateHealth(provider: string): ProviderHealthRecord {
+  let rec = providerHealthMap.get(provider);
+  if (!rec) {
+    rec = {
+      totalRequests: 0,
+      totalFailures: 0,
+      consecutiveFailures: 0,
+      lastStatus: null,
+      lastErrorCategory: null,
+      lastLatencyMs: null,
+      lastSuccessAt: null,
+      lastFailureAt: null,
+      cooldownUntil: 0,
+    };
+    providerHealthMap.set(provider, rec);
+  }
+  return rec;
+}
+
+function recordProviderSuccess(provider: string, latencyMs: number, usage?: { promptTokens?: number; completionTokens?: number }) {
+  const rec = getOrCreateHealth(provider);
+  rec.totalRequests += 1;
+  rec.consecutiveFailures = 0;
+  rec.lastStatus = 200;
+  rec.lastErrorCategory = null;
+  rec.lastLatencyMs = latencyMs;
+  rec.lastSuccessAt = new Date().toISOString();
+  rec.cooldownUntil = 0;
+  if (usage?.promptTokens !== undefined) rec.lastPromptTokens = usage.promptTokens;
+  if (usage?.completionTokens !== undefined) rec.lastCompletionTokens = usage.completionTokens;
+}
+
+function recordProviderFailure(provider: string, error: unknown, latencyMs: number) {
+  const rec = getOrCreateHealth(provider);
+  rec.totalRequests += 1;
+  rec.totalFailures += 1;
+  rec.consecutiveFailures += 1;
+  rec.lastLatencyMs = latencyMs;
+  rec.lastFailureAt = new Date().toISOString();
+  const status = error instanceof ProviderHttpError ? error.status : 502;
+  const category: ProviderErrorCategory = error instanceof ProviderHttpError
+    ? error.category
+    : isTimeoutError(error)
+      ? 'timeout'
+      : 'upstream';
+  rec.lastStatus = status;
+  rec.lastErrorCategory = category;
+
+  if (category === 'rate_limit') {
+    const retryMs = error instanceof ProviderHttpError && error.retryAfterMs
+      ? Math.min(Math.max(error.retryAfterMs, 5_000), 60_000)
+      : Math.min(10_000 * rec.consecutiveFailures, 60_000);
+    rec.cooldownUntil = Date.now() + retryMs;
+  } else if (category === 'auth' && rec.consecutiveFailures >= 1) {
+    // Brief cooldown on auth failures to prevent hammering bad credentials on every turn
+    rec.cooldownUntil = Date.now() + 30_000;
+  }
+}
+
+export function resetProviderHealthForTests() {
+  providerHealthMap.clear();
+}
+
+export function getProviderHealth(): Record<string, {
+  configured: boolean;
+  inCooldown: boolean;
+  cooldownRemainingSec: number;
+  totalRequests: number;
+  totalFailures: number;
+  consecutiveFailures: number;
+  lastStatus: number | null;
+  lastErrorCategory: ProviderErrorCategory | null;
+  lastLatencyMs: number | null;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+}> {
+  const now = Date.now();
+  const result: Record<string, {
+    configured: boolean;
+    inCooldown: boolean;
+    cooldownRemainingSec: number;
+    totalRequests: number;
+    totalFailures: number;
+    consecutiveFailures: number;
+    lastStatus: number | null;
+    lastErrorCategory: ProviderErrorCategory | null;
+    lastLatencyMs: number | null;
+    lastSuccessAt: string | null;
+    lastFailureAt: string | null;
+  }> = {};
+  for (const name of Array.from(new Set([...providerOrder(), ...providerHealthMap.keys()]))) {
+    const rec = providerHealthMap.get(name);
+    const remainingMs = rec ? Math.max(0, rec.cooldownUntil - now) : 0;
+    result[name] = {
+      configured: isProviderConfigured(name),
+      inCooldown: remainingMs > 0,
+      cooldownRemainingSec: Math.ceil(remainingMs / 1000),
+      totalRequests: rec?.totalRequests || 0,
+      totalFailures: rec?.totalFailures || 0,
+      consecutiveFailures: rec?.consecutiveFailures || 0,
+      lastStatus: rec?.lastStatus ?? null,
+      lastErrorCategory: rec?.lastErrorCategory ?? null,
+      lastLatencyMs: rec?.lastLatencyMs ?? null,
+      lastSuccessAt: rec?.lastSuccessAt ?? null,
+      lastFailureAt: rec?.lastFailureAt ?? null,
+    };
+  }
+  return result;
+}
+
+function orderAvailableProviders(candidates: readonly string[]): string[] {
+  const now = Date.now();
+  const unique = Array.from(new Set(candidates)).filter(isProviderConfigured);
+  const healthy: string[] = [];
+  const cooling: string[] = [];
+  for (const provider of unique) {
+    const rec = providerHealthMap.get(provider);
+    if (rec && rec.cooldownUntil > now) cooling.push(provider);
+    else healthy.push(provider);
+  }
+  return [...healthy, ...cooling];
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === 'TimeoutError' || err.name === 'AbortError' || /timeout|timed out|aborted/i.test(err.message);
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const seconds = Number(headerValue.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  const dateMs = Date.parse(headerValue);
+  if (Number.isFinite(dateMs)) return Math.max(0, dateMs - Date.now());
+  return undefined;
+}
+
+function classifyStatus(status: number, detail = ''): ProviderErrorCategory {
+  const lower = detail.toLowerCase();
   if (status === 401 || status === 403) return 'auth';
+  if (
+    status === 400 &&
+    (lower.includes('api_key_invalid') || lower.includes('api key not valid') || lower.includes('invalid api key') || lower.includes('unauthorized'))
+  ) {
+    return 'auth';
+  }
+  if (status === 400 || status === 422) return 'bad_request';
+  if (status === 404) return 'not_found';
+  if (status === 408) return 'timeout';
   if (status === 429) return 'rate_limit';
   return 'upstream';
+}
+
+function extractMessageContent(content: unknown): string {
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .map(part => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object' && 'text' in part && typeof (part as { text: unknown }).text === 'string') {
+          return (part as { text: string }).text;
+        }
+        return '';
+      })
+      .join('')
+      .trim();
+  }
+  return '';
+}
+
+async function extractHttpErrorDetail(response: Response): Promise<string> {
+  try {
+    const rawText = await response.text();
+    if (!rawText) return '';
+    try {
+      const parsed = JSON.parse(rawText) as {
+        error?: { message?: string } | string;
+        message?: string;
+        detail?: string;
+      };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim().slice(0, 220);
+      if (parsed.error && typeof parsed.error === 'object' && parsed.error.message) return String(parsed.error.message).slice(0, 220);
+      if (parsed.message) return String(parsed.message).slice(0, 220);
+      if (parsed.detail) return String(parsed.detail).slice(0, 220);
+    } catch {
+      return rawText.trim().slice(0, 220);
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+function deriveExhaustedHttpStatus(failures: Array<{ status: number; category: ProviderErrorCategory }>): number {
+  if (failures.length === 0) return 502;
+  if (failures.every(f => f.category === 'rate_limit')) return 429;
+  if (failures.every(f => f.category === 'timeout')) return 504;
+  if (failures.every(f => f.category === 'bad_request')) return 400;
+  if (failures.every(f => f.category === 'auth')) return 503;
+  return 502;
+}
+
+function formatFailureSummary(failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }>): string {
+  return failures.map(f => {
+    if (f.category === 'auth' && f.provider === 'gemini') {
+      return `gemini: ${f.message} (check GEMINI_API_KEY in Settings > Secrets)`;
+    }
+    if (f.category === 'auth' && f.provider === 'mistral') {
+      return `mistral: ${f.message} (check MISTRAL_API_KEY in server environment)`;
+    }
+    if (f.category === 'not_found') {
+      return `${f.provider}: ${f.message} (verify model ID or API endpoint)`;
+    }
+    if (f.category === 'rate_limit') {
+      return `${f.provider}: rate limit reached (${f.message})`;
+    }
+    return `${f.provider}: ${f.message}`;
+  }).join('; ');
 }
 
 function stripJsonFences(text: string): string {
@@ -89,26 +362,50 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
       return await fn();
     } catch (err) {
       lastError = err;
+      const isPermanent =
+        err instanceof ProviderHttpError &&
+        (err.category === 'auth' || err.category === 'bad_request' || err.category === 'not_found' || err.category === 'validation');
       const retryable =
-        err instanceof ProviderHttpError
-          ? err.category === 'rate_limit' || err.category === 'upstream'
-          : err instanceof Error && /timeout|network|fetch/i.test(err.message);
+        !isPermanent &&
+        (err instanceof ProviderHttpError
+          ? err.category === 'rate_limit' || err.category === 'upstream' || err.category === 'timeout'
+          : isTimeoutError(err) || (err instanceof Error && /network|fetch|econnreset|socket/i.test(err.message)));
       if (!retryable || attempt >= maxAttempts) break;
-      await new Promise(resolve => setTimeout(resolve, 450 * attempt));
+      const retryAfterMs = err instanceof ProviderHttpError ? err.retryAfterMs : undefined;
+      if (retryAfterMs !== undefined && retryAfterMs > 5_000) {
+        // Don't block the request thread for long Retry-After windows; let fallback handle it.
+        break;
+      }
+      const jitter = Math.floor(Math.random() * 120);
+      const delayMs = retryAfterMs !== undefined ? retryAfterMs : 450 * attempt + jitter;
+      await new Promise(resolve => setTimeout(resolve, delayMs));
     }
   }
   throw lastError;
 }
 
-function createGeminiClient() {
-  return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY!,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: timeoutMs },
-  });
+let cachedGeminiClient: { apiKey: string; client: GoogleGenAI } | null = null;
+
+function createGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY || '';
+  if (!cachedGeminiClient || cachedGeminiClient.apiKey !== apiKey) {
+    cachedGeminiClient = {
+      apiKey,
+      client: new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: timeoutMs },
+      }),
+    };
+  }
+  return cachedGeminiClient.client;
 }
 
-async function requestGemini(prompt: string, expectJson: boolean, systemInstruction: string): Promise<unknown> {
-  const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+async function requestGemini(
+  prompt: string,
+  expectJson: boolean,
+  systemInstruction: string,
+): Promise<{ value: unknown; usage?: { promptTokens?: number; completionTokens?: number } }> {
+  const model = (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
   const ai = createGeminiClient();
   try {
     const interaction = await ai.interactions.create({
@@ -119,9 +416,19 @@ async function requestGemini(prompt: string, expectJson: boolean, systemInstruct
       ...(expectJson ? { response_format: { type: 'text', mime_type: 'application/json' } } : {}),
     });
     const text = interaction.output_text?.trim() || '';
-    if (!text) throw new ProviderHttpError('Gemini returned an empty response', 502, 'upstream');
-    return expectJson ? extractFirstJson(text) : text;
+    if (!text) {
+      throw new ProviderHttpError(`Gemini (${model}) returned an empty response`, 502, 'upstream', { provider: 'gemini' });
+    }
+    const usageObj = (interaction as { usage?: { input_tokens?: number; output_tokens?: number } }).usage;
+    return {
+      value: expectJson ? extractFirstJson(text) : text,
+      usage: usageObj ? { promptTokens: usageObj.input_tokens, completionTokens: usageObj.output_tokens } : undefined,
+    };
   } catch (err: unknown) {
+    if (err instanceof ProviderHttpError) throw err;
+    if (isTimeoutError(err)) {
+      throw new ProviderHttpError(`Gemini request timed out after ${Math.round(timeoutMs / 1000)}s`, 504, 'timeout', { provider: 'gemini' });
+    }
     const body = (err as { body?: string; statusCode?: number; status?: number })?.body;
     const status = (err as { statusCode?: number; status?: number })?.statusCode || (err as { status?: number })?.status || 502;
     let detail = err instanceof Error ? err.message : 'Gemini request failed';
@@ -134,8 +441,58 @@ async function requestGemini(prompt: string, expectJson: boolean, systemInstruct
         // Keep fallback message
       }
     }
-    throw new ProviderHttpError(detail.slice(0, 220), status, classifyStatus(status));
+    const cleanDetail = scrubSecretText(detail).slice(0, 220);
+    throw new ProviderHttpError(cleanDetail, status, classifyStatus(status, cleanDetail), { provider: 'gemini' });
   }
+}
+
+async function requestMistral(
+  prompt: string,
+  expectJson: boolean,
+  systemInstruction: string,
+): Promise<{ value: unknown; usage?: { promptTokens?: number; completionTokens?: number } }> {
+  const model = (process.env.MISTRAL_MODEL || DEFAULT_MISTRAL_MODEL).trim() || DEFAULT_MISTRAL_MODEL;
+  const body: Record<string, unknown> = {
+    model,
+    temperature: 0.35,
+    messages: [
+      { role: 'system', content: systemInstruction },
+      { role: 'user', content: prompt },
+    ],
+  };
+  if (expectJson) {
+    body.response_format = { type: 'json_object' };
+  }
+  const response = await fetch('https://api.mistral.ai/v1/chat/completions', {
+    method: 'POST',
+    signal: abortSignal(),
+    headers: {
+      authorization: `Bearer ${process.env.MISTRAL_API_KEY}`,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const detail = await extractHttpErrorDetail(response);
+    const msg = detail ? `Mistral returned HTTP ${response.status}: ${detail}` : `Mistral returned HTTP ${response.status}`;
+    throw new ProviderHttpError(msg, response.status, classifyStatus(response.status, detail), {
+      provider: 'mistral',
+      retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after')),
+    });
+  }
+  const data = await response.json() as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number };
+  };
+  const text = extractMessageContent(data.choices?.[0]?.message?.content);
+  if (!text) {
+    throw new ProviderHttpError(`Mistral (${model}) returned an empty response`, 502, 'upstream', { provider: 'mistral' });
+  }
+  return {
+    value: expectJson ? extractFirstJson(text) : text,
+    usage: data.usage ? { promptTokens: data.usage.prompt_tokens, completionTokens: data.usage.completion_tokens } : undefined,
+  };
 }
 
 async function requestOpenAICompatible(
@@ -146,7 +503,8 @@ async function requestOpenAICompatible(
   label: string,
   expectJson: boolean,
   systemInstruction: string,
-): Promise<unknown> {
+  providerKey: string,
+): Promise<{ value: unknown; usage?: { promptTokens?: number; completionTokens?: number } }> {
   const headers: Record<string, string> = {
     authorization: `Bearer ${key}`,
     'content-type': 'application/json',
@@ -174,15 +532,30 @@ async function requestOpenAICompatible(
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new ProviderHttpError(`${label} returned HTTP ${response.status}`, response.status, classifyStatus(response.status));
+    const detail = await extractHttpErrorDetail(response);
+    const msg = detail ? `${label} returned HTTP ${response.status}: ${detail}` : `${label} returned HTTP ${response.status}`;
+    throw new ProviderHttpError(msg, response.status, classifyStatus(response.status, detail), {
+      provider: providerKey,
+      retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after')),
+    });
   }
-  const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
-  const text = data.choices?.[0]?.message?.content?.trim() || '';
-  if (!text) throw new ProviderHttpError(`${label} returned an empty response`, 502, 'upstream');
-  return expectJson ? extractFirstJson(text) : text;
+  const data = await response.json() as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number };
+  };
+  const text = extractMessageContent(data.choices?.[0]?.message?.content);
+  if (!text) throw new ProviderHttpError(`${label} returned an empty response`, 502, 'upstream', { provider: providerKey });
+  return {
+    value: expectJson ? extractFirstJson(text) : text,
+    usage: data.usage ? { promptTokens: data.usage.prompt_tokens, completionTokens: data.usage.completion_tokens } : undefined,
+  };
 }
 
-async function requestCohereChat(prompt: string, expectJson: boolean, systemInstruction: string): Promise<unknown> {
+async function requestCohereChat(
+  prompt: string,
+  expectJson: boolean,
+  systemInstruction: string,
+): Promise<{ value: unknown; usage?: { promptTokens?: number; completionTokens?: number } }> {
   const model = process.env.COHERE_CHAT_MODEL || 'command-a-03-2025';
   const body: Record<string, unknown> = {
     model,
@@ -203,52 +576,143 @@ async function requestCohereChat(prompt: string, expectJson: boolean, systemInst
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new ProviderHttpError(`Cohere returned HTTP ${response.status}`, response.status, classifyStatus(response.status));
+    const detail = await extractHttpErrorDetail(response);
+    const msg = detail ? `Cohere returned HTTP ${response.status}: ${detail}` : `Cohere returned HTTP ${response.status}`;
+    throw new ProviderHttpError(msg, response.status, classifyStatus(response.status, detail), {
+      provider: 'cohere',
+      retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after')),
+    });
   }
-  const data = await response.json() as { message?: { content?: Array<{ type?: string; text?: string }> } };
+  const data = await response.json() as {
+    message?: { content?: Array<{ type?: string; text?: string }> };
+    usage?: { billed_units?: { input_tokens?: number; output_tokens?: number } };
+  };
   const text = data.message?.content?.map(c => c.text || '').join('').trim() || '';
-  if (!text) throw new ProviderHttpError('Cohere returned an empty response', 502, 'upstream');
-  return expectJson ? extractFirstJson(text) : text;
+  if (!text) throw new ProviderHttpError('Cohere returned an empty response', 502, 'upstream', { provider: 'cohere' });
+  return {
+    value: expectJson ? extractFirstJson(text) : text,
+    usage: data.usage?.billed_units
+      ? { promptTokens: data.usage.billed_units.input_tokens, completionTokens: data.usage.billed_units.output_tokens }
+      : undefined,
+  };
 }
 
-async function callProvider(provider: string, prompt: string, expectJson = true, systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.'): Promise<unknown> {
+interface ProviderAdapter {
+  name: string;
+  isConfigured: () => boolean;
+  invoke: (prompt: string, expectJson: boolean, systemInstruction: string) => Promise<{
+    value: unknown;
+    usage?: { promptTokens?: number; completionTokens?: number };
+  }>;
+}
+
+const providerAdapters: Record<string, ProviderAdapter> = {
+  gemini: {
+    name: 'gemini',
+    isConfigured: () => Boolean(process.env.GEMINI_API_KEY),
+    invoke: (prompt, expectJson, systemInstruction) => requestGemini(prompt, expectJson, systemInstruction),
+  },
+  mistral: {
+    name: 'mistral',
+    isConfigured: () => Boolean(process.env.MISTRAL_API_KEY),
+    invoke: (prompt, expectJson, systemInstruction) => requestMistral(prompt, expectJson, systemInstruction),
+  },
+  groq: {
+    name: 'groq',
+    isConfigured: () => Boolean(process.env.GROQ_API_KEY),
+    invoke: (prompt, expectJson, systemInstruction) =>
+      requestOpenAICompatible(
+        'https://api.groq.com/openai/v1',
+        process.env.GROQ_API_KEY!,
+        process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+        prompt,
+        'Groq',
+        expectJson,
+        systemInstruction,
+        'groq',
+      ),
+  },
+  openrouter: {
+    name: 'openrouter',
+    isConfigured: () => Boolean(process.env.OPENROUTER_API_KEY),
+    invoke: (prompt, expectJson, systemInstruction) => {
+      const model = process.env.OPENROUTER_MODEL || 'google/gemma-3-4b-it:free';
+      if (!model.endsWith(':free')) {
+        throw new ProviderHttpError('OpenRouter model must end in :free.', 400, 'bad_request', { provider: 'openrouter' });
+      }
+      return requestOpenAICompatible(
+        'https://openrouter.ai/api/v1',
+        process.env.OPENROUTER_API_KEY!,
+        model,
+        prompt,
+        'OpenRouter',
+        expectJson,
+        systemInstruction,
+        'openrouter',
+      );
+    },
+  },
+  nvidia: {
+    name: 'nvidia',
+    isConfigured: () => Boolean(process.env.NVIDIA_API_KEY),
+    invoke: (prompt, expectJson, systemInstruction) =>
+      requestOpenAICompatible(
+        'https://integrate.api.nvidia.com/v1',
+        process.env.NVIDIA_API_KEY!,
+        process.env.NVIDIA_MODEL || 'meta/llama-3.3-70b-instruct',
+        prompt,
+        'NVIDIA',
+        expectJson,
+        systemInstruction,
+        'nvidia',
+      ),
+  },
+  huggingface: {
+    name: 'huggingface',
+    isConfigured: () => Boolean(hfToken()),
+    invoke: (prompt, expectJson, systemInstruction) =>
+      requestOpenAICompatible(
+        'https://router.huggingface.co/v1',
+        hfToken(),
+        process.env.HUGGINGFACE_MODEL || 'Qwen/Qwen2.5-72B-Instruct',
+        prompt,
+        'Hugging Face',
+        expectJson,
+        systemInstruction,
+        'huggingface',
+      ),
+  },
+  cohere: {
+    name: 'cohere',
+    isConfigured: () => Boolean(process.env.COHERE_API_KEY),
+    invoke: (prompt, expectJson, systemInstruction) => requestCohereChat(prompt, expectJson, systemInstruction),
+  },
+};
+
+async function callProvider(
+  provider: string,
+  prompt: string,
+  expectJson = true,
+  systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.',
+): Promise<unknown> {
+  const adapter = providerAdapters[provider];
+  if (!adapter || !adapter.isConfigured()) {
+    throw new Error(`${provider} is not configured`);
+  }
   const safePrompt = redactPersonalData(prompt);
-  if (provider === 'gemini' && process.env.GEMINI_API_KEY) {
-    return withRetry(() => requestGemini(safePrompt, expectJson, systemInstruction));
+  const startedAt = Date.now();
+  try {
+    const result = await withRetry(() => adapter.invoke(safePrompt, expectJson, systemInstruction));
+    recordProviderSuccess(provider, Date.now() - startedAt, result.usage);
+    return result.value;
+  } catch (error) {
+    const latencyMs = Date.now() - startedAt;
+    recordProviderFailure(provider, error, latencyMs);
+    const status = error instanceof ProviderHttpError ? error.status : 502;
+    const category = error instanceof ProviderHttpError ? error.category : isTimeoutError(error) ? 'timeout' : 'upstream';
+    console.warn(`[StudyStein AI] provider=${provider} status=${status} category=${category} latencyMs=${latencyMs}`);
+    throw error;
   }
-  if (provider === 'groq' && process.env.GROQ_API_KEY) {
-    return withRetry(() =>
-      requestOpenAICompatible('https://api.groq.com/openai/v1', process.env.GROQ_API_KEY!, process.env.GROQ_MODEL || 'llama-3.3-70b-versatile', safePrompt, 'Groq', expectJson, systemInstruction),
-    );
-  }
-  if (provider === 'openrouter' && process.env.OPENROUTER_API_KEY) {
-    const model = process.env.OPENROUTER_MODEL || 'google/gemma-3-4b-it:free';
-    if (!model.endsWith(':free')) {
-      throw new ProviderHttpError('OpenRouter model must end in :free.', 400, 'upstream');
-    }
-    return withRetry(() =>
-      requestOpenAICompatible('https://openrouter.ai/api/v1', process.env.OPENROUTER_API_KEY!, model, safePrompt, 'OpenRouter', expectJson, systemInstruction),
-    );
-  }
-  if (provider === 'mistral' && process.env.MISTRAL_API_KEY) {
-    return withRetry(() =>
-      requestOpenAICompatible('https://api.mistral.ai/v1', process.env.MISTRAL_API_KEY!, process.env.MISTRAL_MODEL || 'mistral-small-latest', safePrompt, 'Mistral', expectJson, systemInstruction),
-    );
-  }
-  if (provider === 'nvidia' && process.env.NVIDIA_API_KEY) {
-    return withRetry(() =>
-      requestOpenAICompatible('https://integrate.api.nvidia.com/v1', process.env.NVIDIA_API_KEY!, process.env.NVIDIA_MODEL || 'meta/llama-3.3-70b-instruct', safePrompt, 'NVIDIA', expectJson, systemInstruction),
-    );
-  }
-  if (provider === 'huggingface' && hfToken()) {
-    return withRetry(() =>
-      requestOpenAICompatible('https://router.huggingface.co/v1', hfToken(), process.env.HUGGINGFACE_MODEL || 'Qwen/Qwen2.5-72B-Instruct', safePrompt, 'Hugging Face', expectJson, systemInstruction),
-    );
-  }
-  if (provider === 'cohere' && process.env.COHERE_API_KEY) {
-    return withRetry(() => requestCohereChat(safePrompt, expectJson, systemInstruction));
-  }
-  throw new Error(`${provider} is not configured`);
 }
 
 async function runStructuredPrompt<T>(
@@ -257,11 +721,11 @@ async function runStructuredPrompt<T>(
   systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.',
   preferredProviders: readonly string[] = [],
 ): Promise<{ data: T; provider: string }> {
-  const configured = Array.from(new Set([...preferredProviders, ...providerOrder()])).filter(isProviderConfigured);
+  const configured = orderAvailableProviders([...preferredProviders, ...providerOrder()]);
   if (configured.length === 0) {
-    throw new Error('No AI provider is configured. Add a provider key (e.g. GEMINI_API_KEY) to your server environment.');
+    throw new Error('No AI provider is configured. Add a provider key (e.g. GEMINI_API_KEY or MISTRAL_API_KEY) to your server environment.');
   }
-  const failures: string[] = [];
+  const failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }> = [];
   for (const provider of configured) {
     let validationFeedback = '';
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -276,7 +740,12 @@ async function runStructuredPrompt<T>(
           validationFeedback = error.message.slice(0, 800);
           continue;
         }
-        failures.push(`${provider}: ${error instanceof Error ? error.message : 'request failed'}`);
+        failures.push({
+          provider,
+          status: error instanceof ProviderHttpError ? error.status : isTimeoutError(error) ? 504 : 502,
+          category: error instanceof ProviderHttpError ? error.category : isTimeoutError(error) ? 'timeout' : 'upstream',
+          message: error instanceof Error ? error.message : 'request failed',
+        });
         break;
       }
 
@@ -287,11 +756,20 @@ async function runStructuredPrompt<T>(
           validationFeedback = error instanceof Error ? error.message.slice(0, 800) : 'The JSON did not match the required schema.';
           continue;
         }
-        failures.push(`${provider}: ${error instanceof Error ? error.message : 'response validation failed'}`);
+        failures.push({
+          provider,
+          status: 502,
+          category: 'validation',
+          message: error instanceof Error ? error.message : 'response validation failed',
+        });
       }
     }
   }
-  throw new Error(`All configured AI providers failed: ${failures.join('; ')}`);
+  throw new ProviderExhaustedError(
+    `All configured AI providers failed: ${formatFailureSummary(failures)}`,
+    failures,
+    deriveExhaustedHttpStatus(failures),
+  );
 }
 
 export async function rerankContext(query: string, sourceText: string): Promise<string> {
@@ -348,24 +826,38 @@ export async function generateLesson(input: { topic?: string; subject?: string; 
 }
 
 export async function answerQuestion(input: { question: string; topic: string; grade: string; sourceText: string }): Promise<{ text: string; provider: string }> {
-  const configured = Array.from(new Set(['groq', ...providerOrder()])).filter(isProviderConfigured);
+  const configured = orderAvailableProviders(['groq', ...providerOrder()]);
   if (!configured.length) {
-    throw new Error('No AI provider is configured. Add a provider key to your server environment.');
+    throw new Error('No AI provider is configured. Add a provider key (e.g. GEMINI_API_KEY or MISTRAL_API_KEY) to your server environment.');
   }
   const focusedSource = await rerankContext(input.question, input.sourceText);
   const prompt = `Answer the learner or teacher's question for grade ${input.grade || 'unspecified'} about ${input.topic}. Explain the concept step-by-step rather than giving a one-word reply. Use the supplied lesson materials as the primary evidence. If the answer is not present in the material, say so and clearly mark any general-knowledge explanation. Never invent citations. Return plain text.\n\nQuestion: ${input.question}\n\nMaterials:\n${focusedSource.slice(0, 30000)}`;
   const systemInstruction = 'You are StudyStein Tutor, a clear, patient educator. Explain concepts clearly in plain text without inventing sources.';
+  const failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }> = [];
 
   for (const provider of configured) {
     try {
       const value = await callProvider(provider, prompt, false, systemInstruction);
       if (typeof value === 'string' && value.trim()) return { text: value.trim(), provider };
-      if (typeof value === 'object' && value !== null && 'text' in value) return { text: String((value as { text: unknown }).text), provider };
-    } catch {
-      // Try next configured provider
+      if (typeof value === 'object' && value !== null && 'text' in value) {
+        const text = String((value as { text: unknown }).text).trim();
+        if (text) return { text, provider };
+      }
+      failures.push({ provider, status: 502, category: 'upstream', message: 'Returned an empty answer.' });
+    } catch (error) {
+      failures.push({
+        provider,
+        status: error instanceof ProviderHttpError ? error.status : isTimeoutError(error) ? 504 : 502,
+        category: error instanceof ProviderHttpError ? error.category : isTimeoutError(error) ? 'timeout' : 'upstream',
+        message: error instanceof Error ? error.message : 'request failed',
+      });
     }
   }
-  throw new Error('All configured AI providers failed to answer the question.');
+  throw new ProviderExhaustedError(
+    `All configured AI providers failed to answer the question: ${formatFailureSummary(failures)}`,
+    failures,
+    deriveExhaustedHttpStatus(failures),
+  );
 }
 
 export async function interpretOrchestrationIntent(input: {

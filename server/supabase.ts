@@ -11,6 +11,158 @@ export interface AuthContext {
 let adminClient: SupabaseClient | null | undefined;
 let anonClient: SupabaseClient | null | undefined;
 
+function isAnonOrPublishableKey(key: string | undefined): boolean {
+  if (!key) return false;
+  if (key.startsWith('sb_publishable_')) return true;
+  if (!key.includes('.')) return false;
+  try {
+    const parts = key.split('.');
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { role?: string };
+    return payload.role === 'anon';
+  } catch {
+    return false;
+  }
+}
+
+export function formatProfileDbError(
+  error: { code?: string; message?: string; details?: string } | null | undefined,
+  context: 'signup' | 'signin' | 'session' = 'signup',
+): { status: number; code: string; error: string } {
+  const code = String(error?.code || '');
+  const rawMessage = String(error?.message || '').trim();
+  const safeDetail = rawMessage
+    .replace(/(AIza[0-9A-Za-z_-]{20,}|sb_secret_[0-9A-Za-z_-]+|eyJ[0-9A-Za-z_.-]{20,})/g, '[REDACTED]')
+    .slice(0, 160);
+
+  if (isAnonOrPublishableKey(process.env.SUPABASE_SERVICE_ROLE_KEY) || (
+    Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY) &&
+    process.env.SUPABASE_SERVICE_ROLE_KEY === process.env.SUPABASE_ANON_KEY
+  )) {
+    return {
+      status: 503,
+      code: 'misconfigured_service_key',
+      error: 'SUPABASE_SERVICE_ROLE_KEY is set to an anon/publishable key instead of the service_role/secret key. Update SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+    };
+  }
+  if (code === '42501' && /permission denied/i.test(rawMessage)) {
+    return {
+      status: 503,
+      code: 'profile_permission_denied',
+      error: `Supabase denied database access (${safeDetail || 'permission denied'}). Grant service_role access to the public tables by running supabase/migrations/007_service_role_grants.sql in Supabase Dashboard > SQL Editor.`,
+    };
+  }
+  if (code === '42501' || /row-level security/i.test(rawMessage)) {
+    return {
+      status: 503,
+      code: 'profile_rls_blocked',
+      error: `Supabase blocked saving the profile due to Row Level Security${safeDetail ? ` (${safeDetail})` : ''}. Verify SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets is the real service_role/secret key and run supabase/migrations/007_service_role_grants.sql.`,
+    };
+  }
+  if (/permission denied/i.test(rawMessage)) {
+    return {
+      status: 503,
+      code: 'profile_permission_denied',
+      error: `Supabase denied database access (${safeDetail}). Run supabase/migrations/007_service_role_grants.sql in Supabase Dashboard > SQL Editor.`,
+    };
+  }
+  if (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    /relation .*profiles.* does not exist|could not find the table .*profiles/i.test(rawMessage)
+  ) {
+    return {
+      status: 503,
+      code: 'missing_profiles_table',
+      error: 'The public.profiles table does not exist in Supabase (or PostgREST schema cache is stale). Run the SQL migrations in Supabase Dashboard > SQL Editor, then run: notify pgrst, \'reload schema\';',
+    };
+  }
+  if (code === '42703' || code === 'PGRST204' || /column .* does not exist|schema cache/i.test(rawMessage)) {
+    return {
+      status: 503,
+      code: 'profiles_schema_mismatch',
+      error: `The public.profiles table is missing an expected column (${safeDetail || code}). Re-run supabase/migrations/001_initial_schema.sql in the Supabase SQL Editor.`,
+    };
+  }
+  if (code === '23503' || /foreign key/i.test(rawMessage)) {
+    return {
+      status: 409,
+      code: 'duplicate_or_unconfirmed',
+      error: 'This email may already be registered in Supabase Auth (possibly unconfirmed). Try signing in or resending the verification email.',
+    };
+  }
+  if (code === '23505' || /duplicate key|unique constraint/i.test(rawMessage)) {
+    return {
+      status: 409,
+      code: 'duplicate_email',
+      error: 'An account profile with this email already exists. Please sign in instead.',
+    };
+  }
+  if (/invalid api key|jwt|unauthorized|401/i.test(rawMessage)) {
+    return {
+      status: 503,
+      code: 'invalid_service_key',
+      error: 'SUPABASE_SERVICE_ROLE_KEY was rejected by Supabase. Copy the current service_role/secret key from Supabase Project Settings > API into Settings > Secrets.',
+    };
+  }
+  const action = context === 'signup' ? 'saved' : 'verified';
+  const suffix = [code, safeDetail].filter(Boolean).join(': ');
+  return {
+    status: 502,
+    code: 'profile_error',
+    error: suffix
+      ? `Account profile could not be ${action} (${suffix}).`
+      : `Account profile could not be ${action}.`,
+  };
+}
+
+export async function diagnoseSupabaseProfiles(): Promise<{
+  serviceKeyConfigured: boolean;
+  serviceKeyLooksLikeAnonKey: boolean;
+  status: 'ok' | 'missing_service_key' | 'misconfigured_service_key' | 'missing_table' | 'permission_denied' | 'rls_blocked' | 'invalid_key' | 'error';
+  code?: string;
+  hint?: string;
+}> {
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!process.env.SUPABASE_URL || !serviceKey) {
+    return { serviceKeyConfigured: false, serviceKeyLooksLikeAnonKey: false, status: 'missing_service_key', hint: 'Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.' };
+  }
+  const looksAnon = isAnonOrPublishableKey(serviceKey) || serviceKey === process.env.SUPABASE_ANON_KEY;
+  if (looksAnon) {
+    return {
+      serviceKeyConfigured: true,
+      serviceKeyLooksLikeAnonKey: true,
+      status: 'misconfigured_service_key',
+      hint: 'SUPABASE_SERVICE_ROLE_KEY is an anon/publishable key. Replace it with the service_role/secret key from Supabase Project Settings > API.',
+    };
+  }
+  const admin = getSupabaseAdmin();
+  if (!admin) {
+    return { serviceKeyConfigured: false, serviceKeyLooksLikeAnonKey: false, status: 'missing_service_key' };
+  }
+  const { error } = await admin
+    .from('profiles')
+    .select('id,email,display_name,role')
+    .limit(0);
+  if (!error) {
+    return { serviceKeyConfigured: true, serviceKeyLooksLikeAnonKey: false, status: 'ok' };
+  }
+  const formatted = formatProfileDbError(error, 'signin');
+  const statusMap: Record<string, 'missing_table' | 'permission_denied' | 'rls_blocked' | 'invalid_key' | 'error'> = {
+    missing_profiles_table: 'missing_table',
+    profile_permission_denied: 'permission_denied',
+    profile_rls_blocked: 'rls_blocked',
+    invalid_service_key: 'invalid_key',
+  };
+  return {
+    serviceKeyConfigured: true,
+    serviceKeyLooksLikeAnonKey: false,
+    status: statusMap[formatted.code] || 'error',
+    code: error.code || formatted.code,
+    hint: formatted.error,
+  };
+}
+
 export function supabaseStatus() {
   const url = Boolean(process.env.SUPABASE_URL);
   const anon = Boolean(process.env.SUPABASE_ANON_KEY);
@@ -65,19 +217,51 @@ export async function resolveAuthContext(req: express.Request): Promise<AuthCont
   let role: 'student' | 'teacher' | 'admin' = 'student';
   const admin = getSupabaseAdmin();
   if (admin) {
-    const { data: profile } = await admin
+    const { data: profile, error: profileError } = await admin
       .from('profiles')
       .select('role')
       .eq('id', data.user.id)
       .maybeSingle();
-    if (profile?.role === 'teacher' || profile?.role === 'admin' || profile?.role === 'student') {
+    if (profileError) {
+      throw new Error('Could not verify your account profile.');
+    }
+    if (!profile) {
+      let { error: createError } = await admin.from('profiles').upsert({
+        id: data.user.id,
+        email: (data.user.email || '').trim().toLowerCase(),
+        display_name: '',
+        role: 'student',
+      }, { onConflict: 'id', ignoreDuplicates: true });
+      if (createError && (createError.code === '42703' || createError.code === 'PGRST204') && /display_name/i.test(String(createError.message || ''))) {
+        const retry = await admin.from('profiles').upsert({
+          id: data.user.id,
+          email: (data.user.email || '').trim().toLowerCase(),
+          role: 'student',
+        }, { onConflict: 'id', ignoreDuplicates: true });
+        createError = retry.error;
+      }
+      if (createError) {
+        throw new Error('Could not initialize your account profile.');
+      }
+      const { data: createdProfile, error: rereadError } = await admin
+        .from('profiles')
+        .select('role')
+        .eq('id', data.user.id)
+        .maybeSingle();
+      if (rereadError) {
+        throw new Error('Could not verify your initialized account profile.');
+      }
+      if (createdProfile?.role === 'teacher' || createdProfile?.role === 'admin' || createdProfile?.role === 'student') {
+        role = createdProfile.role;
+      }
+    } else if (profile.role === 'teacher' || profile.role === 'admin' || profile.role === 'student') {
       role = profile.role;
     }
   }
 
   return {
     userId: data.user.id,
-    email: data.user.email || '',
+    email: (data.user.email || '').trim().toLowerCase(),
     role,
   };
 }
@@ -104,6 +288,14 @@ export async function createSupabaseDownloadUrl(bucket: string, objectPath: stri
   const { data, error } = await admin.storage.from(bucket).createSignedUrl(objectPath, expiresInSec);
   if (error || !data?.signedUrl) return null;
   return data.signedUrl;
+}
+
+export async function downloadFromSupabaseStorage(bucket: string, objectPath: string): Promise<Buffer | null> {
+  const admin = getSupabaseAdmin();
+  if (!admin) return null;
+  const { data, error } = await admin.storage.from(bucket).download(objectPath);
+  if (error || !data) return null;
+  return Buffer.from(await data.arrayBuffer());
 }
 
 export async function supabaseCreateProject(input: {
@@ -149,6 +341,18 @@ export async function supabaseUpdateProject(
     .eq('id', projectId)
     .eq('owner_id', ownerId);
   if (error) throw new Error(`Could not update the durable project: ${error.message}`);
+  return true;
+}
+
+export async function supabaseDeleteProject(projectId: string, ownerId: string) {
+  const admin = getSupabaseAdmin();
+  if (!admin) return false;
+  const { error } = await admin
+    .from('projects')
+    .delete()
+    .eq('id', projectId)
+    .eq('owner_id', ownerId);
+  if (error) throw new Error(`Could not delete the durable project: ${error.message}`);
   return true;
 }
 

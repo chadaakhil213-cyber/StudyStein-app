@@ -119,8 +119,21 @@ export function MindMapStudio({ root, title }: Props) {
   };
 
   const exportHtml = () => {
-    const dataJson = JSON.stringify(root).replace(/</g, '\\u003c');
-    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>${(title || root.label).replace(/</g, '&lt;')} — Mind Map</title><style>body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f8fafc;color:#172554}ul{list-style:none;padding-left:22px;border-left:2px solid #93c5fd}li{margin:10px 0}.node{background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:10px 14px;display:inline-block}b{display:block;font-size:15px}small{color:#475569}</style><h1>${(title || root.label).replace(/</g, '&lt;')}</h1><div id="map"></div><script>const tree=${dataJson};function render(n){const li=document.createElement('li');li.innerHTML='<div class="node"><b>'+n.label+'</b><small>'+n.summary+'</small></div>';if(n.children&&n.children.length){const ul=document.createElement('ul');n.children.forEach(c=>ul.appendChild(render(c)));li.appendChild(ul);}return li;}const ul=document.createElement('ul');ul.appendChild(render(tree));document.getElementById('map').appendChild(ul);</script></html>`;
+    const escapeHtml = (value: string) =>
+      value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    const safeTitle = escapeHtml(title || root.label || 'Study Mind Map');
+    const dataJson = JSON.stringify(root)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026')
+      .replace(/\u2028/g, '\\u2028')
+      .replace(/\u2029/g, '\\u2029');
+    const html = `<!doctype html><html lang="en"><meta charset="utf-8"><title>${safeTitle} — Mind Map</title><style>body{font-family:system-ui,sans-serif;margin:0;padding:24px;background:#f8fafc;color:#172554}ul{list-style:none;padding-left:22px;border-left:2px solid #93c5fd}li{margin:10px 0}.node{background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:10px 14px;display:inline-block}b{display:block;font-size:15px}small{color:#475569}</style><h1>${safeTitle}</h1><div id="map"></div><script>const tree=${dataJson};function render(n){const li=document.createElement('li');const box=document.createElement('div');box.className='node';const b=document.createElement('b');b.textContent=String(n.label??'');const small=document.createElement('small');small.textContent=String(n.summary??'');box.appendChild(b);box.appendChild(small);li.appendChild(box);if(Array.isArray(n.children)&&n.children.length){const ul=document.createElement('ul');n.children.forEach(c=>ul.appendChild(render(c)));li.appendChild(ul);}return li;}const ul=document.createElement('ul');ul.appendChild(render(tree));document.getElementById('map').appendChild(ul);</script></html>`;
     downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), 'studystein-mindmap.html');
   };
 

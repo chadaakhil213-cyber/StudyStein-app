@@ -159,6 +159,16 @@ export async function searchOpenAlex(query: string): Promise<{ papers: OpenAlexP
     }>;
   };
 
+  const safeHttpUrl = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   const papers: OpenAlexPaper[] = (data.results || [])
     .filter(item => item.title)
     .map(item => ({
@@ -168,8 +178,8 @@ export async function searchOpenAlex(query: string): Promise<{ papers: OpenAlexP
       authors: (item.authorships || []).slice(0, 4).map(a => a.author?.display_name || '').filter(Boolean),
       venue: item.primary_location?.source?.display_name,
       citedByCount: item.cited_by_count || 0,
-      openAccessUrl: item.open_access?.oa_url,
-      doiUrl: item.doi || item.id,
+      openAccessUrl: safeHttpUrl(item.open_access?.oa_url),
+      doiUrl: safeHttpUrl(item.doi || item.id),
       abstractSnippet: reconstructAbstract(item.abstract_inverted_index),
     }));
 

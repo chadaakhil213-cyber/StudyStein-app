@@ -1,4 +1,4 @@
-import { useMemo, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -42,6 +42,21 @@ import { AnatomyStudio } from './AnatomyStudio';
 import { PhysicsStudio } from './PhysicsStudio';
 import { VoiceStudio } from './VoiceStudio';
 import { ProblemVisualizer } from './ProblemVisualizer';
+import { ChapterLibraryPanel } from './ChapterLibraryPanel';
+import { ProgressDashboard } from './ProgressDashboard';
+import {
+  buildMasterySummary,
+  loadChapterLibrary,
+  normalizeTopicKey,
+  saveChapterLibrary,
+  upsertChapter,
+  type ChapterActivityType,
+  type ChapterMasterySummary,
+  type ChapterRecord,
+  type ProgressBlurtingItem,
+  type ProgressQuizItem,
+  type WeakConceptItem,
+} from '../chapterLibrary';
 
 type StudentTab =
   | 'notes'
@@ -57,6 +72,7 @@ type StudentTab =
   | 'progress';
 
 interface Props {
+  sessionScopeKey?: string;
   onError: (msg: string) => void;
   onNotice: (msg: string) => void;
 }
@@ -86,14 +102,15 @@ interface OrchestrationResult {
   };
 }
 
-export function StudentWorkspace({ onError, onNotice }: Props) {
+export function StudentWorkspace({ sessionScopeKey = 'local', onError, onNotice }: Props) {
   const [tab, setTab] = useState<StudentTab>('notes');
   const [simulationSpec, setSimulationSpec] = useState<SimulationSpec | null>(null);
   const [explorerScene, setExplorerScene] = useState<ExplorerScene | null>(null);
   const [orchestrationSessionId] = useState(() => {
-    const key = 'studystein:learning-session-id';
+    const key = `studystein:learning-session-id:${sessionScopeKey}`;
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     const saved = window.sessionStorage.getItem(key);
-    if (saved) return saved;
+    if (saved && uuidPattern.test(saved)) return saved;
     const id = window.crypto.randomUUID();
     window.sessionStorage.setItem(key, id);
     return id;
@@ -158,10 +175,45 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
   } | null>(null);
   const [progressBusy, setProgressBusy] = useState(false);
   const [progressError, setProgressError] = useState('');
+  const [chapters, setChapters] = useState<ChapterRecord[]>(() => loadChapterLibrary(sessionScopeKey));
   const [progress, setProgress] = useState<{
-    quizzes: Array<{ topic: string; score: number; total: number; weakConcepts: string[]; createdAt: string; evidenceType: 'quiz' }>;
-    blurting: Array<{ topic: string; coverageScore: number; summary: string; createdAt: string; evidenceType: 'blurting' }>;
+    quizzes: ProgressQuizItem[];
+    blurting: ProgressBlurtingItem[];
   }>({ quizzes: [], blurting: [] });
+
+  useEffect(() => {
+    saveChapterLibrary(sessionScopeKey, chapters);
+  }, [sessionScopeKey, chapters]);
+
+  const activeTopicKey = useMemo(
+    () => (topic.trim() || notes?.title ? normalizeTopicKey(topic || notes?.title || '') : ''),
+    [topic, notes?.title],
+  );
+
+  const masteryOverview = useMemo(
+    () => buildMasterySummary(chapters, progress.quizzes, progress.blurting),
+    [chapters, progress.quizzes, progress.blurting],
+  );
+
+  const linkChapterActivity = useCallback((patch: {
+    title: string;
+    notes?: SmartNotes | null;
+    sourcePreview?: string;
+    lastActivityType: ChapterActivityType;
+  }) => {
+    if (!patch.title.trim()) return;
+    setChapters(current =>
+      upsertChapter(current, {
+        title: patch.title,
+        subject,
+        grade,
+        studyMode,
+        notes: patch.notes,
+        sourcePreview: patch.sourcePreview,
+        lastActivityType: patch.lastActivityType,
+      }).chapters,
+    );
+  }, [subject, grade, studyMode]);
 
   const availableHeadings = useMemo(() => {
     const set = new Set<string>();
@@ -215,6 +267,12 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
       if (result.output?.notes) {
         setNotes(result.output.notes);
         setNotesProvider(result.provider || '');
+        linkChapterActivity({
+          title: result.output.notes.title || result.intent.topic || topic || 'Study Chapter',
+          notes: result.output.notes,
+          sourcePreview: orchestrationSourceText,
+          lastActivityType: 'notes',
+        });
       }
       if (result.output?.quiz && result.output.quizId) {
         setQuiz(result.output.quiz);
@@ -320,7 +378,13 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
       });
       setNotes(res.notes);
       setNotesProvider(res.provider);
-      onNotice(`Smart Notes & Mind Map created via ${res.provider}.`);
+      linkChapterActivity({
+        title: res.notes.title || topic.trim() || 'Study Chapter',
+        notes: res.notes,
+        sourcePreview: combinedSourceText,
+        lastActivityType: 'notes',
+      });
+      onNotice(`Smart Notes & Mind Map linked to chapter "${res.notes.title || topic.trim()}" via ${res.provider}.`);
     } catch (e) {
       onError(e instanceof Error ? e.message : 'Smart Notes generation failed.');
     } finally {
@@ -393,6 +457,12 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
         }),
       });
       setBlurtResult(res.evaluation);
+      linkChapterActivity({
+        title: effectiveTopic,
+        sourcePreview: combinedSourceText,
+        lastActivityType: 'blurting',
+      });
+      void loadProgress(true);
     } catch (e) {
       onError(e instanceof Error ? e.message : 'Blurting evaluation failed.');
     } finally {
@@ -450,6 +520,12 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
       });
       setGradeResult(res);
       setQuizId('');
+      linkChapterActivity({
+        title: topic.trim() || quiz.title,
+        sourcePreview: combinedSourceText,
+        lastActivityType: 'quiz',
+      });
+      void loadProgress(true);
     } catch (e) {
       onError(e instanceof Error ? e.message : 'Grading failed.');
     } finally {
@@ -457,16 +533,82 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
     }
   };
 
-  const loadProgress = async () => {
-    setProgressBusy(true);
-    setProgressError('');
+  const loadProgress = useCallback(async (silent = false) => {
+    if (!silent) setProgressBusy(true);
+    if (!silent) setProgressError('');
     try {
       setProgress(await api<typeof progress>('/api/student/progress'));
     } catch (e) {
-      setProgressError(e instanceof Error ? e.message : 'Learning evidence could not be loaded.');
+      if (!silent) setProgressError(e instanceof Error ? e.message : 'Learning evidence could not be loaded.');
     } finally {
-      setProgressBusy(false);
+      if (!silent) setProgressBusy(false);
     }
+  }, []);
+
+  useEffect(() => {
+    void loadProgress(true);
+  }, [loadProgress]);
+
+  const openLinkedChapter = (chapter: ChapterMasterySummary, targetTab: 'notes' | 'mindmap' | 'blurting' | 'quiz' = 'notes') => {
+    setTopic(chapter.title);
+    if (chapter.subject && chapter.subject !== 'General') setSubject(chapter.subject);
+    if (chapter.grade) setGrade(chapter.grade);
+    setStudyMode(chapter.studyMode);
+    setNotes(chapter.record?.notes || null);
+    setNotesProvider('');
+    setQuiz(null);
+    setQuizId('');
+    setQuizAnswers({});
+    setGradeResult(null);
+    setBlurtResult(null);
+    setRecallText('');
+    setTab(targetTab);
+    onNotice(`Opened linked chapter "${chapter.title}".`);
+  };
+
+  const handleReviewConcept = (item: WeakConceptItem, targetTab: 'notes' | 'blurting' | 'quiz') => {
+    const matched = masteryOverview.chapters.find(c => c.topicKey === item.topicKey);
+    if (matched) {
+      setTopic(matched.title);
+      if (matched.subject && matched.subject !== 'General') setSubject(matched.subject);
+      if (matched.grade) setGrade(matched.grade);
+      setNotes(matched.record?.notes || null);
+    } else {
+      setTopic(item.chapterTitle);
+      setNotes(null);
+    }
+    setStudyMode('revision');
+    setQuiz(null);
+    setQuizId('');
+    setQuizAnswers({});
+    setGradeResult(null);
+    setBlurtResult(null);
+    setTab(targetTab);
+    onNotice(`Revision mode ready for "${item.chapterTitle}" — focus on: ${item.concept}.`);
+  };
+
+  const startNewChapter = () => {
+    setTopic('');
+    setNotes(null);
+    setNotesProvider('');
+    setPastedText('');
+    setMaterials([]);
+    setProjectId('');
+    setSelectedHeadings([]);
+    setManualSection('');
+    setQuiz(null);
+    setQuizId('');
+    setQuizAnswers({});
+    setGradeResult(null);
+    setBlurtResult(null);
+    setRecallText('');
+    setTab('notes');
+    onNotice('Ready for a new chapter. Generate Smart Notes or start a quiz to auto-link it.');
+  };
+
+  const removeSavedChapter = (topicKey: string) => {
+    setChapters(current => current.filter(c => c.topicKey !== topicKey));
+    onNotice('Removed chapter from your local library. Verified quiz history remains in Progress Record.');
   };
 
   const tabs: Array<{ id: StudentTab; label: string; icon: typeof BookOpen }> = [
@@ -487,10 +629,10 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
     <div className="workspace-stack">
       <section className="welcome-row">
         <div>
-          <div className="eyebrow"><Sparkles size={14} /> STUDENT LEARNING STUDIO</div>
-          <h1>Master any chapter <span>from memory to mastery.</span></h1>
+          <div className="eyebrow"><Sparkles size={14} /> EXAM-READY STUDENT STUDIO</div>
+          <h1>Master any chapter <span>from recall to exam day.</span></h1>
           <p>
-            Choose First-time Learning or Exam Revision, focus on full chapters or specific headings, generate 3D object breakdowns and physics simulations, test active recall with Blurting, and verify understanding.
+            Every chapter auto-links your Smart Notes, Mind Map, Blurting recall, and Knowledge Quizzes. Track mastery from verified attempts and clear weak concepts right from your review queue.
           </p>
         </div>
         <div className="welcome-badge">
@@ -716,6 +858,14 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
         )}
       </section>
 
+      <ChapterLibraryPanel
+        chapters={masteryOverview.chapters}
+        activeTopicKey={activeTopicKey}
+        onSelectChapter={openLinkedChapter}
+        onNewChapter={startNewChapter}
+        onRemoveChapter={removeSavedChapter}
+      />
+
       {/* Studio Sub-tabs */}
       <nav className="studio-tab-bar" aria-label="Student learning tools">
         {tabs.map(t => (
@@ -730,6 +880,11 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
           >
             <t.icon size={15} />
             <span>{t.label}</span>
+            {t.id === 'progress' && masteryOverview.weakConceptQueue.length > 0 && (
+              <small className="tab-review-badge" aria-label={`${masteryOverview.weakConceptQueue.length} concepts to review`}>
+                {masteryOverview.weakConceptQueue.length}
+              </small>
+            )}
           </button>
         ))}
       </nav>
@@ -1154,6 +1309,16 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
                       <small>Answer: {b.correctAnswer} · {b.explanation}</small>
                     </div>
                   ))}
+                  <div className="studio-btn-group">
+                    <button type="button" className="secondary-btn" onClick={() => { setTab('progress'); void loadProgress(); }}>
+                      <History size={14} /> Open Progress & Review Queue
+                    </button>
+                    {gradeResult.weakConcepts.length > 0 && (
+                      <button type="button" className="primary-btn" onClick={() => { setStudyMode('revision'); setTab('blurting'); }}>
+                        <Brain size={14} /> Practice weak concepts with Blurting
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1162,52 +1327,16 @@ export function StudentWorkspace({ onError, onNotice }: Props) {
       )}
 
       {tab === 'progress' && (
-        <section className="panel studio-card">
-          <div className="panel-heading compact-inline">
-            <div className="step-number"><History size={15} /></div>
-            <div>
-              <h2>Student Progress Record</h2>
-              <p>Review evidence from completed knowledge quizzes and Blurting sessions. Opening a page is not counted as mastery.</p>
-            </div>
-            <button type="button" className="secondary-btn" onClick={() => void loadProgress()} disabled={progressBusy}>
-              {progressBusy ? <><LoaderCircle size={14} className="spin" /> Loading…</> : 'Refresh record'}
-            </button>
-          </div>
-          {progressError && <p className="inline-error" role="alert">{progressError}</p>}
-          {progressBusy && progress.quizzes.length === 0 && progress.blurting.length === 0 ? (
-            <div className="studio-empty"><LoaderCircle size={24} className="spin" /><b>Loading learning evidence…</b></div>
-          ) : progress.quizzes.length === 0 && progress.blurting.length === 0 ? (
-            <div className="studio-empty">
-              <History size={28} />
-              <b>No learning evidence recorded yet</b>
-              <p>Complete a knowledge quiz or Blurting session to begin your progress record.</p>
-            </div>
-          ) : (
-            <div className="series-list">
-              {[
-                ...progress.quizzes.map(item => ({ ...item, date: item.createdAt, sortTime: Date.parse(item.createdAt) || 0 })),
-                ...progress.blurting.map(item => ({ ...item, date: item.createdAt, sortTime: Date.parse(item.createdAt) || 0 })),
-              ].sort((a, b) => b.sortTime - a.sortTime).map((item, index) => (
-                <article className="series-card" key={`${item.evidenceType}-${item.createdAt}-${index}`}>
-                  <span className="pill-tag">{item.evidenceType === 'quiz' ? 'Knowledge quiz' : 'Blurting recall'}</span>
-                  <h3>{item.topic}</h3>
-                  <small>{new Date(item.date).toLocaleString()}</small>
-                  {item.evidenceType === 'quiz' ? (
-                    <>
-                      <p>Score: {item.score}/{item.total}</p>
-                      {item.weakConcepts.length > 0 && <p>Review: {item.weakConcepts.join(', ')}</p>}
-                    </>
-                  ) : (
-                    <>
-                      <p>Concept coverage: {item.coverageScore}%</p>
-                      <p>{item.summary}</p>
-                    </>
-                  )}
-                </article>
-              ))}
-            </div>
-          )}
-        </section>
+        <ProgressDashboard
+          overview={masteryOverview}
+          quizzes={progress.quizzes}
+          blurting={progress.blurting}
+          busy={progressBusy}
+          error={progressError}
+          onRefresh={() => void loadProgress()}
+          onOpenChapter={openLinkedChapter}
+          onReviewConcept={handleReviewConcept}
+        />
       )}
     </div>
   );
