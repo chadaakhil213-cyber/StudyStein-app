@@ -64,8 +64,9 @@ import {
 import { captureServerError } from './sentry.js';
 import {
   createSupabaseDownloadUrl,
+  createAnonAuthClient,
   getSupabaseAdmin,
-  getSupabaseAnon,
+  getUserRole,
   resolveAuthContext,
   supabaseStatus,
   uploadToSupabaseStorage,
@@ -91,6 +92,7 @@ import {
   orchestrationCapabilities,
   updateLearningMemory,
 } from './orchestration.js';
+import { clearSessionCookie, readSessionCookie, setSessionCookie } from './session.js';
 import {
   LessonSchema,
   outputFormats,
@@ -779,10 +781,32 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
   }
 });
 
-// Authentication (Supabase Auth when configured; honest local-mode status otherwise)
+// Authentication (Supabase Auth when configured; honest local-mode status otherwise).
+// Sessions persist in an httpOnly cookie so a page refresh or a brief access-token
+// expiry never logs a student out; Bearer tokens remain supported for API clients.
 app.get('/api/auth/status', async (req, res) => {
   const sb = supabaseStatus();
-  const user = await resolveAuthContext(req);
+  let user = await resolveAuthContext(req);
+  if (!user && sb.authEnabled) {
+    const saved = readSessionCookie(req);
+    const anon = saved ? createAnonAuthClient() : null;
+    if (saved && anon) {
+      const { data, error } = await anon.auth.refreshSession({ refresh_token: saved.refreshToken });
+      if (!error && data.session && data.user) {
+        setSessionCookie(req, res, {
+          accessToken: data.session.access_token,
+          refreshToken: data.session.refresh_token,
+        });
+        user = {
+          userId: data.user.id,
+          email: data.user.email || '',
+          role: await getUserRole(data.user.id),
+        };
+      } else if (error) {
+        clearSessionCookie(res);
+      }
+    }
+  }
   res.json({
     authEnabled: sb.authEnabled,
     authenticated: Boolean(user),
@@ -808,7 +832,7 @@ app.post('/api/auth/signup', authLimiter, async (req, res) => {
     }
   }
 
-  const anon = getSupabaseAnon();
+  const anon = createAnonAuthClient();
   if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
   const admin = getSupabaseAdmin();
   if (!admin) return res.status(503).json({ error: 'Supabase server credentials are required to create an account profile.' });
@@ -818,31 +842,35 @@ app.post('/api/auth/signup', authLimiter, async (req, res) => {
     password: body.data.password,
   });
   if (error) return res.status(400).json({ error: error.message });
+  if (!data.user) return res.status(502).json({ error: 'Account creation returned no user. Please try again.' });
 
-  if (admin && data.user) {
+  // Supabase returns an identity-less obfuscated user when the email already
+  // exists; never touch profiles in that case (anti-enumeration).
+  const isNewIdentity = Boolean(data.user.identities && data.user.identities.length > 0);
+  if (isNewIdentity) {
     const { error: profileError } = await admin.from('profiles').upsert({
       id: data.user.id,
       email: body.data.email,
       display_name: body.data.displayName || '',
       role: body.data.role,
     }, { onConflict: 'id', ignoreDuplicates: true });
-    if (profileError) return res.status(502).json({ error: 'Account created, but its profile could not be saved. Contact the StudyStein owner.' });
+    if (profileError) {
+      // Roll back so no orphaned auth account is left without a profile.
+      await admin.auth.admin.deleteUser(data.user.id).catch(() => undefined);
+      return res.status(502).json({ error: 'Account could not be created. Please try again.' });
+    }
   }
 
-  let savedRole: 'student' | 'teacher' | 'admin' = 'student';
-  if (data.user) {
-    const { data: profile, error: profileReadError } = await admin
-      .from('profiles')
-      .select('role')
-      .eq('id', data.user.id)
-      .maybeSingle();
-    if (profileReadError || !profile || !['student', 'teacher', 'admin'].includes(profile.role)) {
-      return res.status(502).json({ error: 'Account created, but its role could not be verified. Contact the StudyStein owner.' });
-    }
-    savedRole = profile.role;
+  if (data.session?.access_token && data.session?.refresh_token) {
+    setSessionCookie(req, res, {
+      accessToken: data.session.access_token,
+      refreshToken: data.session.refresh_token,
+    });
   }
   res.status(201).json({
-    user: data.user ? { userId: data.user.id, email: data.user.email, role: savedRole } : null,
+    user: isNewIdentity
+      ? { userId: data.user.id, email: data.user.email || body.data.email, role: await getUserRole(data.user.id) }
+      : null,
     accessToken: data.session?.access_token || null,
     needsEmailVerification: !data.session,
   });
@@ -855,7 +883,7 @@ app.post('/api/auth/signin', authLimiter, async (req, res) => {
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Provide email and password.' });
 
-  const anon = getSupabaseAnon();
+  const anon = createAnonAuthClient();
   if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
 
   const { data, error } = await anon.auth.signInWithPassword({
@@ -866,17 +894,57 @@ app.post('/api/auth/signin', authLimiter, async (req, res) => {
     return res.status(401).json({ error: error?.message || 'Invalid credentials.' });
   }
 
-  let role: 'student' | 'teacher' | 'admin' = 'student';
-  const admin = getSupabaseAdmin();
-  if (admin) {
-    const { data: profile } = await admin.from('profiles').select('role').eq('id', data.user.id).maybeSingle();
-    if (profile?.role === 'teacher' || profile?.role === 'admin') role = profile.role;
+  if (data.session.access_token && data.session.refresh_token) {
+    setSessionCookie(req, res, {
+      accessToken: data.session.access_token,
+      refreshToken: data.session.refresh_token,
+    });
   }
 
   res.json({
     accessToken: data.session.access_token,
-    user: { userId: data.user.id, email: data.user.email || '', role },
+    user: { userId: data.user.id, email: data.user.email || '', role: await getUserRole(data.user.id) },
   });
+});
+
+app.post('/api/auth/refresh', authLimiter, async (req, res) => {
+  const saved = readSessionCookie(req);
+  if (!saved) return res.status(401).json({ error: 'No saved session. Sign in again.' });
+
+  const anon = createAnonAuthClient();
+  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+
+  const { data, error } = await anon.auth.refreshSession({ refresh_token: saved.refreshToken });
+  if (error || !data.session || !data.user) {
+    clearSessionCookie(res);
+    return res.status(401).json({ error: 'Your session has expired. Sign in again.' });
+  }
+
+  setSessionCookie(req, res, {
+    accessToken: data.session.access_token,
+    refreshToken: data.session.refresh_token,
+  });
+  res.json({
+    accessToken: data.session.access_token,
+    user: { userId: data.user.id, email: data.user.email || '', role: await getUserRole(data.user.id) },
+  });
+});
+
+app.post('/api/auth/signout', async (req, res) => {
+  const saved = readSessionCookie(req);
+  clearSessionCookie(res);
+  if (saved) {
+    const anon = createAnonAuthClient();
+    if (anon) {
+      try {
+        await anon.auth.setSession({ access_token: saved.accessToken, refresh_token: saved.refreshToken });
+        await anon.auth.signOut();
+      } catch {
+        // Revocation is best-effort; the cookie is already cleared.
+      }
+    }
+  }
+  res.json({ signedOut: true });
 });
 
 app.use('/api/materials', requireAnyUser);

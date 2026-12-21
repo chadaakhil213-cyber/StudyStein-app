@@ -1,12 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateLesson, generateSimulationSpec, providerStatus } from './ai.js';
+import { generateLesson, generateSimulationSpec, providerStatus, resetProviderCooldownsForTests } from './ai.js';
 import { DiagramVisualSchema } from './types.js';
 
-const envNames = ['GEMINI_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'AI_PROVIDER_ORDER', 'GROQ_MODEL', 'OPENROUTER_MODEL'];
+const providerEnvNames = [
+  'GEMINI_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'MISTRAL_API_KEY',
+  'NVIDIA_API_KEY', 'HF_TOKEN', 'HUGGINGFACE_API_KEY', 'COHERE_API_KEY',
+];
+const envNames = [
+  ...providerEnvNames,
+  'AI_PROVIDER_ORDER', 'GEMINI_MODEL', 'GROQ_MODEL', 'OPENROUTER_MODEL',
+  'MISTRAL_MODEL', 'NVIDIA_MODEL', 'HUGGINGFACE_MODEL', 'COHERE_CHAT_MODEL',
+];
 const original = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+
+function clearAllProviders() {
+  for (const name of providerEnvNames) process.env[name] = '';
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
+  resetProviderCooldownsForTests();
   for (const [name, value] of Object.entries(original)) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
@@ -86,8 +99,45 @@ describe('provider adapter safety',()=>{
     const status=providerStatus();expect(status.gemini).toBe(true);expect(JSON.stringify(status)).not.toContain('unit-test-secret');
   });
   it('surfaces a specific no-provider-configured message instead of fabricating a lesson',async()=>{
-    process.env.GEMINI_API_KEY='';process.env.GROQ_API_KEY='';process.env.OPENROUTER_API_KEY='';
+    clearAllProviders();
     await expect(generateLesson({topic:'Photosynthesis',prompt:'Explain this for grade 9.',sourceText:''})).rejects.toThrow('No AI provider is configured');
+  });
+
+  it('does not retry an invalid request and surfaces the provider error detail', async () => {
+    clearAllProviders();
+    process.env.AI_PROVIDER_ORDER = 'groq';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: 'The model does not exist' } }), { status: 400 }),
+    );
+    await expect(generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' }))
+      .rejects.toThrow(/HTTP 400[\s\S]*does not exist/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('cools down a rate-limited provider and fails over without hammering it', async () => {
+    clearAllProviders();
+    process.env.AI_PROVIDER_ORDER = 'groq,openrouter';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    process.env.OPENROUTER_API_KEY = 'openrouter-test-key';
+    process.env.OPENROUTER_MODEL = 'google/gemma-3-4b-it:free';
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('rate limited', { status: 429 }))
+      .mockResolvedValueOnce(new Response('rate limited', { status: 429 }))
+      .mockImplementation(() => Promise.resolve(new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] }),
+      )));
+
+    const first = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(first.provider).toBe('openrouter');
+    // groq: initial attempt + one backoff retry; openrouter: success
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    const second = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(second.provider).toBe('openrouter');
+    // groq is cooling down: skipped with no network call, only openrouter is called
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock.mock.calls[3][0]).toContain('openrouter.ai');
   });
 
   it('sends authenticated OpenRouter JSON requests server-side after an auth failure on the first provider', async () => {
