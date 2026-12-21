@@ -19,8 +19,17 @@ const mocks = vi.hoisted(() => ({
 vi.mock('./supabase.js', () => ({
   supabaseStatus: mocks.supabaseStatus,
   resolveAuthContext: mocks.resolveAuthContext,
-  getSupabaseAnon: () => ({ auth: { signUp: mocks.signUp, signInWithPassword: mocks.signInWithPassword } }),
-  getSupabaseAdmin: () => ({ from: mocks.from }),
+  createAnonAuthClient: () => ({
+    auth: {
+      signUp: mocks.signUp,
+      signInWithPassword: mocks.signInWithPassword,
+      refreshSession: vi.fn(),
+      setSession: vi.fn(),
+      signOut: vi.fn(),
+    },
+  }),
+  getUserRole: async (userId: string) => mocks.profiles.get(userId) || 'student',
+  getSupabaseAdmin: () => ({ from: mocks.from, auth: { admin: { deleteUser: vi.fn() } } }),
   createSupabaseDownloadUrl: vi.fn(),
   uploadToSupabaseStorage: vi.fn(),
 }));
@@ -124,8 +133,8 @@ describe('authorization gates and teacher signup', () => {
     });
     mocks.signUp.mockResolvedValue({
       data: {
-        user: { id: 'new-user-id', email: 'new@example.test' },
-        session: { access_token: 'created-token' },
+        user: { id: 'new-user-id', email: 'new@example.test', identities: [{ id: 'identity-1' }] },
+        session: { access_token: 'created-token', refresh_token: 'created-refresh' },
       },
       error: null,
     });
@@ -246,6 +255,23 @@ describe('authorization gates and teacher signup', () => {
       profile: { id: 'new-user-id', email: 'new@example.test', display_name: '', role: 'teacher' },
       options: { onConflict: 'id', ignoreDuplicates: true },
     });
+    const cookie = response.headers.get('set-cookie') || '';
+    expect(cookie).toContain('studystein_session=');
+    expect(cookie).toContain('HttpOnly');
+  });
+
+  it('refresh requires an existing session cookie', async () => {
+    const { response } = await send('/api/auth/refresh', { method: 'POST' });
+    expect(response.status).toBe(401);
+  });
+
+  it('signs out by expiring the session cookie', async () => {
+    const { response, body } = await send('/api/auth/signout', { method: 'POST' });
+    expect(response.status).toBe(200);
+    expect(body).toMatchObject({ signedOut: true });
+    const cookie = response.headers.get('set-cookie') || '';
+    expect(cookie).toContain('studystein_session=');
+    expect(cookie).toContain('Max-Age=0');
   });
 
   it('creates a student account without a teacher code', async () => {

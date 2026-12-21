@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type express from 'express';
+import { readSessionCookie } from './session.js';
 
 export interface AuthContext {
   userId: string;
@@ -50,10 +51,37 @@ export function getSupabaseAnon(): SupabaseClient | null {
   return anonClient;
 }
 
+// Fresh client per auth operation: a shared supabase-js client retains auth state
+// in memory, which must never leak between requests or users on a server.
+export function createAnonAuthClient(): SupabaseClient | null {
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_ANON_KEY;
+  if (!url || !key) return null;
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+export async function getUserRole(userId: string): Promise<'student' | 'teacher' | 'admin'> {
+  const admin = getSupabaseAdmin();
+  if (!admin) return 'student';
+  const { data: profile } = await admin
+    .from('profiles')
+    .select('role')
+    .eq('id', userId)
+    .maybeSingle();
+  if (profile?.role === 'teacher' || profile?.role === 'admin' || profile?.role === 'student') {
+    return profile.role;
+  }
+  return 'student';
+}
+
 export async function resolveAuthContext(req: express.Request): Promise<AuthContext | null> {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
+  let token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    token = readSessionCookie(req)?.accessToken || '';
+  }
   if (!token) return null;
 
   const client = getSupabaseAdmin() || getSupabaseAnon();
@@ -62,23 +90,10 @@ export async function resolveAuthContext(req: express.Request): Promise<AuthCont
   const { data, error } = await client.auth.getUser(token);
   if (error || !data.user) return null;
 
-  let role: 'student' | 'teacher' | 'admin' = 'student';
-  const admin = getSupabaseAdmin();
-  if (admin) {
-    const { data: profile } = await admin
-      .from('profiles')
-      .select('role')
-      .eq('id', data.user.id)
-      .maybeSingle();
-    if (profile?.role === 'teacher' || profile?.role === 'admin' || profile?.role === 'student') {
-      role = profile.role;
-    }
-  }
-
   return {
     userId: data.user.id,
     email: data.user.email || '',
-    role,
+    role: await getUserRole(data.user.id),
   };
 }
 

@@ -48,20 +48,67 @@ function isProviderConfigured(name: string): boolean {
   return false;
 }
 
+type ProviderErrorCategory = 'auth' | 'rate_limit' | 'timeout' | 'upstream' | 'validation' | 'request_error';
+
 class ProviderHttpError extends Error {
   status: number;
-  category: 'auth' | 'rate_limit' | 'timeout' | 'upstream' | 'validation';
-  constructor(message: string, status: number, category: 'auth' | 'rate_limit' | 'timeout' | 'upstream' | 'validation') {
+  category: ProviderErrorCategory;
+  retryAfterMs?: number;
+  constructor(message: string, status: number, category: ProviderErrorCategory, retryAfterMs?: number) {
     super(message);
     this.status = status;
     this.category = category;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
-function classifyStatus(status: number): 'auth' | 'rate_limit' | 'upstream' {
+// 400/404 mean the request itself is invalid (bad payload, model, or endpoint):
+// retrying the identical request or re-prompting for "validation" cannot help.
+function classifyStatus(status: number): ProviderErrorCategory {
+  if (status === 400 || status === 404) return 'request_error';
   if (status === 401 || status === 403) return 'auth';
   if (status === 429) return 'rate_limit';
   return 'upstream';
+}
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.min(Math.max(seconds * 1000, 0), 60_000);
+  const date = Date.parse(header);
+  if (Number.isFinite(date)) return Math.min(Math.max(date - Date.now(), 0), 60_000);
+  return undefined;
+}
+
+async function responseErrorSnippet(response: Response): Promise<string> {
+  try {
+    const text = (await response.text()).trim().slice(0, 200);
+    return text ? `: ${text}` : '';
+  } catch {
+    return '';
+  }
+}
+
+// After a 429 the provider needs a cool-down window. Skipping it for subsequent
+// calls prevents retry storms and lets failover reach healthier providers.
+const providerCooldownUntil = new Map<string, number>();
+const PROVIDER_COOLDOWN_MS = 60_000;
+
+function isProviderCoolingDown(provider: string): boolean {
+  const until = providerCooldownUntil.get(provider) || 0;
+  if (until <= Date.now()) {
+    providerCooldownUntil.delete(provider);
+    return false;
+  }
+  return true;
+}
+
+function markProviderCooldown(provider: string, retryAfterMs?: number): void {
+  providerCooldownUntil.set(provider, Date.now() + Math.max(retryAfterMs || 0, PROVIDER_COOLDOWN_MS));
+}
+
+export function resetProviderCooldownsForTests(): void {
+  providerCooldownUntil.clear();
 }
 
 function stripJsonFences(text: string): string {
@@ -94,7 +141,11 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
           ? err.category === 'rate_limit' || err.category === 'upstream'
           : err instanceof Error && /timeout|network|fetch/i.test(err.message);
       if (!retryable || attempt >= maxAttempts) break;
-      await new Promise(resolve => setTimeout(resolve, 450 * attempt));
+      const delayMs =
+        err instanceof ProviderHttpError && err.category === 'rate_limit' && err.retryAfterMs !== undefined
+          ? err.retryAfterMs
+          : 1000 * attempt;
+      await new Promise(resolve => setTimeout(resolve, delayMs));
     }
   }
   throw lastError;
@@ -174,7 +225,13 @@ async function requestOpenAICompatible(
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new ProviderHttpError(`${label} returned HTTP ${response.status}`, response.status, classifyStatus(response.status));
+    const snippet = await responseErrorSnippet(response);
+    throw new ProviderHttpError(
+      `${label} returned HTTP ${response.status}${snippet}`,
+      response.status,
+      classifyStatus(response.status),
+      parseRetryAfterMs(response.headers.get('retry-after')),
+    );
   }
   const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
   const text = data.choices?.[0]?.message?.content?.trim() || '';
@@ -203,7 +260,13 @@ async function requestCohereChat(prompt: string, expectJson: boolean, systemInst
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new ProviderHttpError(`Cohere returned HTTP ${response.status}`, response.status, classifyStatus(response.status));
+    const snippet = await responseErrorSnippet(response);
+    throw new ProviderHttpError(
+      `Cohere returned HTTP ${response.status}${snippet}`,
+      response.status,
+      classifyStatus(response.status),
+      parseRetryAfterMs(response.headers.get('retry-after')),
+    );
   }
   const data = await response.json() as { message?: { content?: Array<{ type?: string; text?: string }> } };
   const text = data.message?.content?.map(c => c.text || '').join('').trim() || '';
@@ -211,7 +274,7 @@ async function requestCohereChat(prompt: string, expectJson: boolean, systemInst
   return expectJson ? extractFirstJson(text) : text;
 }
 
-async function callProvider(provider: string, prompt: string, expectJson = true, systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.'): Promise<unknown> {
+async function callProviderRequest(provider: string, prompt: string, expectJson = true, systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.'): Promise<unknown> {
   const safePrompt = redactPersonalData(prompt);
   if (provider === 'gemini' && process.env.GEMINI_API_KEY) {
     return withRetry(() => requestGemini(safePrompt, expectJson, systemInstruction));
@@ -249,6 +312,20 @@ async function callProvider(provider: string, prompt: string, expectJson = true,
     return withRetry(() => requestCohereChat(safePrompt, expectJson, systemInstruction));
   }
   throw new Error(`${provider} is not configured`);
+}
+
+async function callProvider(provider: string, prompt: string, expectJson = true, systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.'): Promise<unknown> {
+  if (isProviderCoolingDown(provider)) {
+    throw new ProviderHttpError(`${provider} is cooling down after a rate limit`, 429, 'rate_limit');
+  }
+  try {
+    return await callProviderRequest(provider, prompt, expectJson, systemInstruction);
+  } catch (error) {
+    if (error instanceof ProviderHttpError && error.category === 'rate_limit') {
+      markProviderCooldown(provider, error.retryAfterMs);
+    }
+    throw error;
+  }
 }
 
 async function runStructuredPrompt<T>(
@@ -356,16 +433,18 @@ export async function answerQuestion(input: { question: string; topic: string; g
   const prompt = `Answer the learner or teacher's question for grade ${input.grade || 'unspecified'} about ${input.topic}. Explain the concept step-by-step rather than giving a one-word reply. Use the supplied lesson materials as the primary evidence. If the answer is not present in the material, say so and clearly mark any general-knowledge explanation. Never invent citations. Return plain text.\n\nQuestion: ${input.question}\n\nMaterials:\n${focusedSource.slice(0, 30000)}`;
   const systemInstruction = 'You are StudyStein Tutor, a clear, patient educator. Explain concepts clearly in plain text without inventing sources.';
 
+  const failures: string[] = [];
   for (const provider of configured) {
     try {
       const value = await callProvider(provider, prompt, false, systemInstruction);
       if (typeof value === 'string' && value.trim()) return { text: value.trim(), provider };
       if (typeof value === 'object' && value !== null && 'text' in value) return { text: String((value as { text: unknown }).text), provider };
-    } catch {
-      // Try next configured provider
+      failures.push(`${provider}: empty response`);
+    } catch (error) {
+      failures.push(`${provider}: ${error instanceof Error ? error.message.slice(0, 160) : 'request failed'}`);
     }
   }
-  throw new Error('All configured AI providers failed to answer the question.');
+  throw new Error(`All configured AI providers failed to answer the question. ${failures.join('; ')}`);
 }
 
 export async function interpretOrchestrationIntent(input: {

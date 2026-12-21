@@ -25,7 +25,7 @@ import {
   X,
   Youtube,
 } from 'lucide-react';
-import { api, setAuthToken } from './api';
+import { api, apiBlob, setAuthToken } from './api';
 import type { ExportItem, Format, Lesson, Material, Project, WorkspaceRole } from './types';
 import { AdminWorkspace } from './components/AdminWorkspace';
 const StudentWorkspace = lazy(() => import('./components/StudentWorkspace').then(module => ({ default: module.StudentWorkspace })));
@@ -322,11 +322,29 @@ export default function App() {
   };
 
   const signOut = () => {
+    void api('/api/auth/signout', { method: 'POST' }).catch(() => undefined);
     setAuthToken(null);
     setAuthStatus(prev => ({ ...prev, authenticated: false, user: null }));
     setAuthMode('signin');
     setNotice('Signed out of cloud session.');
     void refreshData();
+  };
+
+  const downloadExport = async (id: string, fileName?: string) => {
+    setError('');
+    try {
+      const blob = await apiBlob(`/api/exports/${id}/download`);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = fileName || 'studystein-export';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Download failed.');
+    }
   };
 
   const availableRoles: WorkspaceRole[] = !authStatus.authEnabled
@@ -616,7 +634,7 @@ export default function App() {
                         <span className={`status-badge ${item.status}`}>{item.status === 'complete' ? 'Ready' : item.status === 'failed' ? 'Failed' : 'Preparing'}</span>
                         <span className="size-cell">{formatBytes(item.byte_size || item.bytes)}</span>
                         {item.status === 'complete' && item.id ? (
-                          <a className="download-link" href={`/api/exports/${item.id}/download`} download><ArrowDownToLine size={16} />Download</a>
+                          <button type="button" className="download-link" onClick={() => void downloadExport(item.id, item.file_name || item.fileName)}><ArrowDownToLine size={16} />Download</button>
                         ) : (
                           <span className="export-error" title={item.error}>{item.error || 'Unavailable'}</span>
                         )}
