@@ -94,7 +94,7 @@ describe('StudyStein platform APIs, schemas, and security checks', () => {
         }),
       });
       expect(first.status).toBe(200);
-      expect((await first.json() as { message: string }).message).toContain('one direction');
+      expect((await first.json() as { success: boolean; data: { message: string } }).data.message).toContain('one direction');
 
       const second = await originalFetch(baseUrl, {
         method: 'POST',
@@ -108,7 +108,7 @@ describe('StudyStein platform APIs, schemas, and security checks', () => {
         }),
       });
       expect(second.status).toBe(200);
-      expect((await second.json() as { message: string }).message).toContain('one-way doors');
+      expect((await second.json() as { success: boolean; data: { message: string } }).data.message).toContain('one-way doors');
       expect(providerPrompts[0]).toContain('Explain the human heart valves.');
       expect(providerPrompts[0]).not.toContain('riya@example.com');
       expect(providerPrompts[0]).not.toContain('Riya Shah');
@@ -319,8 +319,9 @@ describe('StudyStein platform APIs, schemas, and security checks', () => {
 
       const healthRes = await fetch(`${base}/api/health`);
       expect(healthRes.status).toBe(200);
-      const health = (await healthRes.json()) as { ok: boolean };
-      expect(health.ok).toBe(true);
+      const health = (await healthRes.json()) as { success: boolean; data: { ok: boolean }; error: null };
+      expect(health.success).toBe(true);
+      expect(health.data.ok).toBe(true);
 
       const quizRes = await fetch(`${base}/api/student/quiz`, {
         method: 'POST',
@@ -328,13 +329,14 @@ describe('StudyStein platform APIs, schemas, and security checks', () => {
         body: JSON.stringify({ topic: 'Cell Biology', studyMode: 'first_time', difficulty: 'hard' }),
       });
       expect(quizRes.status).toBe(400);
-      const errBody = (await quizRes.json()) as { error: string };
-      expect(errBody.error).toContain('automatically');
+      const errBody = (await quizRes.json()) as { success: boolean; data: null; error: { message: string; code: string } };
+      expect(errBody.success).toBe(false);
+      expect(errBody.error.message).toContain('automatically');
 
       const capsRes = await fetch(`${base}/api/voice/capabilities`);
       expect(capsRes.status).toBe(200);
-      const caps = (await capsRes.json()) as { tts: { provider: string } };
-      expect(['elevenlabs', 'browser']).toContain(caps.tts.provider);
+      const caps = (await capsRes.json()) as { success: boolean; data: { tts: { provider: string } } };
+      expect(['elevenlabs', 'browser']).toContain(caps.data.tts.provider);
     } finally {
       await new Promise(resolve => server.close(() => resolve(undefined)));
     }
@@ -390,7 +392,7 @@ describe('StudyStein platform APIs, schemas, and security checks', () => {
         }),
       });
       expect(response.status).toBe(200);
-      const result = await response.json() as { score: number; total: number; breakdown: Array<{ correctIndex: number }> };
+      const result = (await response.json() as { success: boolean; data: { score: number; total: number; breakdown: Array<{ correctIndex: number }> } }).data;
       expect(result.score).toBe(1);
       expect(result.total).toBe(3);
       expect(result.breakdown.map(item => item.correctIndex)).toEqual([0, 1, 2]);
@@ -398,7 +400,11 @@ describe('StudyStein platform APIs, schemas, and security checks', () => {
       const progress = await fetch(`${base}/api/student/progress`);
       expect(progress.status).toBe(200);
       expect(await progress.json()).toMatchObject({
-        quizzes: [{ topic: 'Cell Biology', score: 1, total: 3, evidenceType: 'quiz' }],
+        success: true,
+        data: {
+          quizzes: [{ topic: 'Cell Biology', score: 1, total: 3, evidenceType: 'quiz' }],
+        },
+        error: null,
       });
 
       const retry = await fetch(`${base}/api/student/quiz/grade`, {
@@ -429,7 +435,11 @@ describe('StudyStein platform APIs, schemas, and security checks', () => {
         body: JSON.stringify({ materialIds: [materialId] }),
       });
       expect(response.status).toBe(404);
-      expect(await response.json()).toMatchObject({ error: 'One or more selected materials are unavailable.' });
+      expect(await response.json()).toMatchObject({
+        success: false,
+        data: null,
+        error: { message: 'One or more selected materials are unavailable.' },
+      });
     } finally {
       db.prepare('DELETE FROM projects WHERE id=?').run(projectId);
       await new Promise(resolve => server.close(() => resolve(undefined)));

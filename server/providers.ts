@@ -2,6 +2,18 @@ import 'dotenv/config';
 
 const timeoutMs = 20_000;
 
+async function safeReadJson<T>(response: Response, label: string): Promise<T> {
+  const raw = await response.text().catch(() => '');
+  if (!raw || !raw.trim()) {
+    throw new Error(`${label} returned an empty response (HTTP ${response.status}).`);
+  }
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error(`${label} returned a non-JSON response (HTTP ${response.status}).`);
+  }
+}
+
 export interface YoutubeVideo {
   id: string;
   title: string;
@@ -62,7 +74,7 @@ export async function searchYoutubeVideos(query: string): Promise<{ videos: Yout
   const response = await fetch(searchUrl, { signal: AbortSignal.timeout(12_000) });
   if (!response.ok) throw new Error(`YouTube API returned HTTP ${response.status}`);
 
-  const data = await response.json() as {
+  const data = await safeReadJson<{
     items?: Array<{
       id: { videoId: string };
       snippet: {
@@ -73,7 +85,7 @@ export async function searchYoutubeVideos(query: string): Promise<{ videos: Yout
         thumbnails: Record<string, { url: string }>;
       };
     }>;
-  };
+  }>(response, 'YouTube API');
 
   const rawVideos = data.items || [];
   const ids = rawVideos.map(x => x.id?.videoId).filter(Boolean);
@@ -87,9 +99,9 @@ export async function searchYoutubeVideos(query: string): Promise<{ videos: Yout
       detailsUrl.searchParams.set('key', key);
       const detailsRes = await fetch(detailsUrl, { signal: AbortSignal.timeout(8_000) });
       if (detailsRes.ok) {
-        const detailsData = await detailsRes.json() as {
+        const detailsData = await safeReadJson<{
           items?: Array<{ id: string; contentDetails?: { duration?: string } }>;
-        };
+        }>(detailsRes, 'YouTube API details');
         for (const item of detailsData.items || []) {
           const formatted = parseIsoDuration(item.contentDetails?.duration);
           if (formatted) durations.set(item.id, formatted);
@@ -145,7 +157,7 @@ export async function searchOpenAlex(query: string): Promise<{ papers: OpenAlexP
   const response = await fetch(url, { signal: AbortSignal.timeout(12_000), headers });
   if (!response.ok) throw new Error(`OpenAlex returned HTTP ${response.status}`);
 
-  const data = await response.json() as {
+  const data = await safeReadJson<{
     results?: Array<{
       id: string;
       title?: string;
@@ -157,7 +169,7 @@ export async function searchOpenAlex(query: string): Promise<{ papers: OpenAlexP
       authorships?: Array<{ author?: { display_name?: string } }>;
       abstract_inverted_index?: Record<string, number[]>;
     }>;
-  };
+  }>(response, 'OpenAlex');
 
   const safeHttpUrl = (raw: string | undefined): string | undefined => {
     if (!raw) return undefined;
@@ -198,10 +210,10 @@ export async function transcribeAudio(bytes: Buffer, mimeType: string, originalN
       body: new Uint8Array(bytes),
     });
     if (response.ok) {
-      const data = await response.json() as {
+      const data = await safeReadJson<{
         results?: { channels?: Array<{ alternatives?: Array<{ transcript?: string }> }> };
-      };
-      const text = data.results?.channels?.[0]?.alternatives?.[0]?.transcript?.trim() || '';
+      }>(response, 'Deepgram').catch(() => null);
+      const text = data?.results?.channels?.[0]?.alternatives?.[0]?.transcript?.trim() || '';
       if (text) return { text, provider: 'deepgram' };
     }
   }
@@ -217,8 +229,8 @@ export async function transcribeAudio(bytes: Buffer, mimeType: string, originalN
       body: form,
     });
     if (response.ok) {
-      const data = await response.json() as { text?: string };
-      const text = data.text?.trim() || '';
+      const data = await safeReadJson<{ text?: string }>(response, 'Groq Whisper').catch(() => null);
+      const text = data?.text?.trim() || '';
       if (text) return { text, provider: 'groq-whisper' };
     }
   }
@@ -239,7 +251,7 @@ export async function getVoiceCapabilities() {
         headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY! },
       });
       if (response.ok) {
-        const data = await response.json() as {
+        const data = await safeReadJson<{
           voices?: Array<{
             voice_id: string;
             name: string;
@@ -247,7 +259,7 @@ export async function getVoiceCapabilities() {
             preview_url?: string;
             labels?: { accent?: string; language?: string; description?: string };
           }>;
-        };
+        }>(response, 'ElevenLabs');
         for (const v of (data.voices || []).slice(0, 24)) {
           voices.push({
             id: v.voice_id,
@@ -354,6 +366,6 @@ export async function sendEmailWithResend(input: {
     const errBody = await response.text().catch(() => '');
     throw new Error(`Resend returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 120)}` : ''}`);
   }
-  const data = await response.json() as { id?: string };
+  const data = await safeReadJson<{ id?: string }>(response, 'Resend');
   return { id: data.id || 'sent' };
 }

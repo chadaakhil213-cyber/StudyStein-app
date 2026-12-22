@@ -21,16 +21,16 @@ export function requireRole(...roles: AuthContext['role'][]): RequestHandler {
   return (req, res, next) => {
     if (!supabaseStatus().authEnabled) {
       if (process.env.VERCEL || process.env.NODE_ENV === 'production') {
-        return res.status(503).json({ error: 'Supabase Auth is required to access this feature in production.' });
+        return res.status(503).json({ error: 'Supabase Auth is required to access this feature in production.', code: 'AUTH_NOT_CONFIGURED' });
       }
       return next();
     }
 
     void resolveAuthContext(req).then(auth => {
-      if (!auth) return res.status(401).json({ error: 'Sign in to access this feature.' });
+      if (!auth) return res.status(401).json({ error: 'Sign in to access this feature.', code: 'UNAUTHORIZED' });
       req.auth = auth;
       if (roles.length > 0 && !roles.includes(auth.role)) {
-        return res.status(403).json({ error: 'Your account does not have permission to access this feature.' });
+        return res.status(403).json({ error: 'Your account does not have permission to access this feature.', code: 'FORBIDDEN' });
       }
       return next();
     }).catch(next);

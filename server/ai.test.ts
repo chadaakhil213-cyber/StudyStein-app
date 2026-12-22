@@ -1,4 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const geminiMocks = vi.hoisted(() => ({
+  createInteraction: vi.fn(),
+}));
+
+vi.mock('@google/genai', () => ({
+  GoogleGenAI: class MockGoogleGenAI {
+    interactions = { create: geminiMocks.createInteraction };
+  },
+}));
+
 import {
   answerQuestion,
   DEFAULT_GEMINI_MODEL,
@@ -26,6 +37,7 @@ const original = Object.fromEntries(envNames.map(name => [name, process.env[name
 
 beforeEach(() => {
   resetProviderHealthForTests();
+  geminiMocks.createInteraction.mockReset();
 });
 
 afterEach(() => {
@@ -267,5 +279,86 @@ describe('provider adapter safety',()=>{
     expect(exhausted.httpStatus).toBe(503);
     expect(exhausted.message).toContain('MISTRAL_API_KEY');
     expect(exhausted.message).not.toContain('sk-secret12345678901234567890');
+  });
+
+  it('strips <think> tags and extracts JSON cleanly even with trailing braces in prose', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const messyContent = `<think>Reasoning with {fake: true} braces</think>\nHere is the lesson:\n\`\`\`json\n${JSON.stringify(validLesson)}\n\`\`\`\nNote: {see chapter 2}.`;
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ choices: [{ message: { content: messyContent } }] })),
+    );
+
+    const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(result.lesson.title).toBe('Forces');
+  });
+
+  it('handles HTTP 200 HTML and empty bodies from a provider and falls back to the next provider', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq,openrouter,mistral';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    process.env.OPENROUTER_API_KEY = 'openrouter-test-key';
+    process.env.MISTRAL_API_KEY = 'mistral-test-key';
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('<html><body>Bad Gateway</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }))
+      .mockResolvedValueOnce(new Response('<html><body>Bad Gateway</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }))
+      .mockResolvedValueOnce(new Response('', { status: 200 }))
+      .mockResolvedValueOnce(new Response('', { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })));
+
+    const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(result.provider).toBe('mistral');
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('assembles unexpected SSE streaming responses cleanly', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const sseBody = [
+      'data: {"choices":[{"delta":{"content":"Hello "}}]}',
+      'data: {"choices":[{"delta":{"content":"world!"}}]}',
+      'data: [DONE]',
+    ].join('\n\n');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    );
+
+    const res = await answerQuestion({ question: 'Say hi', topic: 'Greeting', grade: '9', sourceText: '' });
+    expect(res.text).toBe('Hello world!');
+  });
+
+  it('retries OpenRouter once without response_format when HTTP 400 rejects json_object mode', async () => {
+    process.env.AI_PROVIDER_ORDER = 'openrouter';
+    process.env.OPENROUTER_API_KEY = 'openrouter-test-key';
+    process.env.OPENROUTER_MODEL = 'google/gemma-3-4b-it:free';
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: 'response_format json_object is not supported' } }), { status: 400 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })));
+
+    const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(result.provider).toBe('openrouter');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { response_format?: unknown };
+    const secondBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body)) as { response_format?: unknown };
+    expect(firstBody.response_format).toEqual({ type: 'json_object' });
+    expect(secondBody.response_format).toBeUndefined();
+  });
+
+  it('falls back from deprecated GEMINI_MODEL to gemini-helium and reads interaction.steps when output_text is missing', async () => {
+    process.env.AI_PROVIDER_ORDER = 'gemini';
+    process.env.GEMINI_API_KEY = 'gemini-test-key';
+    process.env.GEMINI_MODEL = 'gemini-1.5-flash';
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    geminiMocks.createInteraction.mockResolvedValueOnce({
+      steps: [
+        { type: 'thought', text: 'internal reasoning' },
+        { type: 'model_output', content: [{ type: 'text', text: JSON.stringify(validLesson) }] },
+      ],
+    });
+
+    const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(result.provider).toBe('gemini');
+    expect(result.lesson.title).toBe('Forces');
+    expect(geminiMocks.createInteraction).toHaveBeenCalledWith(expect.objectContaining({ model: DEFAULT_GEMINI_MODEL }));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('gemini-1.5-flash'));
   });
 });

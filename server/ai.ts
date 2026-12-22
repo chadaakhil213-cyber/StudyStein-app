@@ -26,10 +26,32 @@ import { supabaseStatus } from './supabase.js';
 import { OrchestrationIntentSchema, redactPersonalData, type OrchestrationIntent } from './orchestration.js';
 
 const timeoutMs = 55_000;
-const abortSignal = () => AbortSignal.timeout(timeoutMs);
+const isVercelRuntime = () => Boolean(process.env.VERCEL);
+const totalRequestBudgetMs = () => (isVercelRuntime() ? 46_000 : 55_000);
+const perCallTimeoutCapMs = () => (isVercelRuntime() ? 22_000 : 55_000);
+const abortSignal = (ms = timeoutMs) => AbortSignal.timeout(Math.max(1_000, ms));
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
 export const DEFAULT_MISTRAL_MODEL = 'mistral-small-latest';
+
+const DEPRECATED_GEMINI_MODELS = new Set([
+  'gemini-1.5-flash',
+  'gemini-1.5-pro',
+  'gemini-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash-thinking',
+]);
+
+function resolveGeminiModel(): string {
+  const raw = (process.env.GEMINI_MODEL || '').trim();
+  if (!raw) return DEFAULT_GEMINI_MODEL;
+  if (DEPRECATED_GEMINI_MODELS.has(raw.toLowerCase())) {
+    console.warn(`[StudyStein AI] GEMINI_MODEL=${raw} is deprecated; using ${DEFAULT_GEMINI_MODEL} instead. Update GEMINI_MODEL in your environment variables.`);
+    return DEFAULT_GEMINI_MODEL;
+  }
+  return raw;
+}
 
 const defaultOrder = 'gemini,groq,openrouter,mistral,nvidia,huggingface,cohere';
 const providerOrder = () =>
@@ -270,21 +292,80 @@ function classifyStatus(status: number, detail = ''): ProviderErrorCategory {
   return 'upstream';
 }
 
-function extractMessageContent(content: unknown): string {
-  if (typeof content === 'string') return content.trim();
-  if (Array.isArray(content)) {
-    return content
+function stripThinkingTags(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+function extractMessageContent(content: unknown, trim = true): string {
+  let text = '';
+  if (typeof content === 'string') {
+    text = content;
+  } else if (Array.isArray(content)) {
+    text = content
       .map(part => {
         if (typeof part === 'string') return part;
-        if (part && typeof part === 'object' && 'text' in part && typeof (part as { text: unknown }).text === 'string') {
-          return (part as { text: string }).text;
+        if (part && typeof part === 'object') {
+          const p = part as { type?: unknown; text?: unknown };
+          if (p.type === 'thinking' || p.type === 'reasoning') return '';
+          if (typeof p.text === 'string') return p.text;
         }
         return '';
       })
-      .join('')
-      .trim();
+      .join('');
+  } else if (content && typeof content === 'object' && 'text' in content && typeof (content as { text: unknown }).text === 'string') {
+    text = (content as { text: string }).text;
   }
-  return '';
+  if (!text) return '';
+  return trim ? stripThinkingTags(text) : text;
+}
+
+function assembleTextFromSse(rawText: string): string | null {
+  if (!/^\s*data:\s*/m.test(rawText)) return null;
+  let combined = '';
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === '[DONE]') continue;
+    try {
+      const evt = JSON.parse(payload) as {
+        choices?: Array<{ delta?: { content?: unknown }; message?: { content?: unknown } }>;
+        delta?: { text?: unknown; content?: unknown };
+        text?: unknown;
+      };
+      const piece =
+        extractMessageContent(evt.choices?.[0]?.delta?.content, false) ||
+        extractMessageContent(evt.choices?.[0]?.message?.content, false) ||
+        (typeof evt.delta?.text === 'string' ? evt.delta.text : '') ||
+        (typeof evt.text === 'string' ? evt.text : '');
+      combined += piece;
+    } catch {
+      // Ignore malformed SSE keep-alive/comment lines
+    }
+  }
+  return stripThinkingTags(combined) || null;
+}
+
+async function parseProviderJson<T>(response: Response, label: string, providerKey: string): Promise<T | { __sseText: string }> {
+  const rawText = await response.text().catch(() => '');
+  if (!rawText || !rawText.trim()) {
+    throw new ProviderHttpError(`${label} returned an empty response body (HTTP ${response.status}).`, 502, 'upstream', { provider: providerKey });
+  }
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    const sseText = assembleTextFromSse(rawText);
+    if (sseText) return { __sseText: sseText };
+    const isHtml = /<!doctype|<html|<head|<body/i.test(rawText.slice(0, 300));
+    throw new ProviderHttpError(
+      isHtml
+        ? `${label} returned an HTML error page instead of JSON (HTTP ${response.status}).`
+        : `${label} returned malformed non-JSON data (HTTP ${response.status}).`,
+      502,
+      'upstream',
+      { provider: providerKey },
+    );
+  }
 }
 
 async function extractHttpErrorDetail(response: Response): Promise<string> {
@@ -338,18 +419,70 @@ function formatFailureSummary(failures: Array<{ provider: string; status: number
 }
 
 function stripJsonFences(text: string): string {
-  return text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  return stripThinkingTags(text).replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+}
+
+function findBalancedJsonCandidate(text: string): string | null {
+  for (let start = 0; start < text.length; start += 1) {
+    const opener = text[start];
+    if (opener !== '{' && opener !== '[') continue;
+    const closer = opener === '{' ? '}' : ']';
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === opener) {
+        depth += 1;
+      } else if (ch === closer) {
+        depth -= 1;
+        if (depth === 0) {
+          const candidate = text.slice(start, i + 1);
+          try {
+            JSON.parse(candidate);
+            return candidate;
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function extractFirstJson(text: string): unknown {
   const cleaned = stripJsonFences(text);
+  if (!cleaned) {
+    throw new ProviderHttpError('The AI provider returned an empty response when JSON was expected.', 502, 'validation');
+  }
   try {
     return JSON.parse(cleaned);
   } catch {
+    const balanced = findBalancedJsonCandidate(cleaned);
+    if (balanced) {
+      return JSON.parse(balanced);
+    }
     const startObj = cleaned.indexOf('{');
     const endObj = cleaned.lastIndexOf('}');
     if (startObj >= 0 && endObj > startObj) {
-      return JSON.parse(cleaned.slice(startObj, endObj + 1));
+      try {
+        return JSON.parse(cleaned.slice(startObj, endObj + 1));
+      } catch {
+        // Fall through to structured validation error below
+      }
     }
     throw new ProviderHttpError('The AI provider returned non-JSON output.', 502, 'validation');
   }
@@ -387,7 +520,7 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
 let cachedGeminiClient: { apiKey: string; client: GoogleGenAI } | null = null;
 
 function createGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY || '';
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!cachedGeminiClient || cachedGeminiClient.apiKey !== apiKey) {
     cachedGeminiClient = {
       apiKey,
@@ -400,22 +533,50 @@ function createGeminiClient(): GoogleGenAI {
   return cachedGeminiClient.client;
 }
 
+function extractGeminiInteractionText(interaction: unknown): string {
+  if (!interaction || typeof interaction !== 'object') return '';
+  const obj = interaction as {
+    output_text?: unknown;
+    steps?: Array<{ type?: string; content?: unknown; text?: unknown }>;
+  };
+  if (typeof obj.output_text === 'string' && obj.output_text.trim()) {
+    return stripThinkingTags(obj.output_text);
+  }
+  if (Array.isArray(obj.steps)) {
+    const parts: string[] = [];
+    for (const step of obj.steps) {
+      if (step?.type === 'model_output') {
+        if (typeof step.text === 'string') parts.push(step.text);
+        else if (step.content) parts.push(extractMessageContent(step.content));
+      }
+    }
+    const joined = stripThinkingTags(parts.join('\n'));
+    if (joined) return joined;
+  }
+  return '';
+}
+
 async function requestGemini(
   prompt: string,
   expectJson: boolean,
   systemInstruction: string,
+  callTimeoutMs = timeoutMs,
+  thinkingLevel?: 'low' | 'medium' | 'high' | 'xhigh',
 ): Promise<{ value: unknown; usage?: { promptTokens?: number; completionTokens?: number } }> {
-  const model = (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  const model = resolveGeminiModel();
   const ai = createGeminiClient();
+  const supportsXHigh = model === 'gemini-helium' || model === 'gemini-4-neon' || model === 'gemini-4-hydrogen';
+  const safeThinkingLevel = thinkingLevel === 'xhigh' && !supportsXHigh ? 'high' : thinkingLevel;
   try {
     const interaction = await ai.interactions.create({
       model,
       input: prompt,
       system_instruction: systemInstruction,
       store: false,
+      ...(safeThinkingLevel ? { generation_config: { thinking_level: safeThinkingLevel } } : {}),
       ...(expectJson ? { response_format: { type: 'text', mime_type: 'application/json' } } : {}),
     });
-    const text = interaction.output_text?.trim() || '';
+    const text = extractGeminiInteractionText(interaction);
     if (!text) {
       throw new ProviderHttpError(`Gemini (${model}) returned an empty response`, 502, 'upstream', { provider: 'gemini' });
     }
@@ -427,7 +588,7 @@ async function requestGemini(
   } catch (err: unknown) {
     if (err instanceof ProviderHttpError) throw err;
     if (isTimeoutError(err)) {
-      throw new ProviderHttpError(`Gemini request timed out after ${Math.round(timeoutMs / 1000)}s`, 504, 'timeout', { provider: 'gemini' });
+      throw new ProviderHttpError(`Gemini request timed out after ${Math.round(callTimeoutMs / 1000)}s`, 504, 'timeout', { provider: 'gemini' });
     }
     const body = (err as { body?: string; statusCode?: number; status?: number })?.body;
     const status = (err as { statusCode?: number; status?: number })?.statusCode || (err as { status?: number })?.status || 502;
@@ -450,10 +611,12 @@ async function requestMistral(
   prompt: string,
   expectJson: boolean,
   systemInstruction: string,
+  callTimeoutMs = timeoutMs,
 ): Promise<{ value: unknown; usage?: { promptTokens?: number; completionTokens?: number } }> {
   const model = (process.env.MISTRAL_MODEL || DEFAULT_MISTRAL_MODEL).trim() || DEFAULT_MISTRAL_MODEL;
   const body: Record<string, unknown> = {
     model,
+    stream: false,
     temperature: 0.35,
     messages: [
       { role: 'system', content: systemInstruction },
@@ -465,9 +628,9 @@ async function requestMistral(
   }
   const response = await fetch('https://api.mistral.ai/v1/chat/completions', {
     method: 'POST',
-    signal: abortSignal(),
+    signal: abortSignal(callTimeoutMs),
     headers: {
-      authorization: `Bearer ${process.env.MISTRAL_API_KEY}`,
+      authorization: `Bearer ${(process.env.MISTRAL_API_KEY || '').trim()}`,
       'content-type': 'application/json',
       accept: 'application/json',
     },
@@ -481,17 +644,20 @@ async function requestMistral(
       retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after')),
     });
   }
-  const data = await response.json() as {
+  const parsed = await parseProviderJson<{
     choices?: Array<{ message?: { content?: unknown } }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number };
-  };
-  const text = extractMessageContent(data.choices?.[0]?.message?.content);
+  }>(response, 'Mistral', 'mistral');
+  const text = '__sseText' in parsed
+    ? stripThinkingTags(parsed.__sseText)
+    : extractMessageContent(parsed.choices?.[0]?.message?.content);
   if (!text) {
     throw new ProviderHttpError(`Mistral (${model}) returned an empty response`, 502, 'upstream', { provider: 'mistral' });
   }
+  const usage = '__sseText' in parsed ? undefined : parsed.usage;
   return {
     value: expectJson ? extractFirstJson(text) : text,
-    usage: data.usage ? { promptTokens: data.usage.prompt_tokens, completionTokens: data.usage.completion_tokens } : undefined,
+    usage: usage ? { promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens } : undefined,
   };
 }
 
@@ -504,10 +670,13 @@ async function requestOpenAICompatible(
   expectJson: boolean,
   systemInstruction: string,
   providerKey: string,
+  callTimeoutMs = timeoutMs,
+  includeResponseFormat = true,
 ): Promise<{ value: unknown; usage?: { promptTokens?: number; completionTokens?: number } }> {
   const headers: Record<string, string> = {
-    authorization: `Bearer ${key}`,
+    authorization: `Bearer ${key.trim()}`,
     'content-type': 'application/json',
+    accept: 'application/json',
   };
   if (label === 'OpenRouter') {
     headers['HTTP-Referer'] = process.env.OPENROUTER_SITE_URL || 'https://studystein.vercel.app';
@@ -515,6 +684,7 @@ async function requestOpenAICompatible(
   }
   const body: Record<string, unknown> = {
     model,
+    stream: false,
     temperature: 0.35,
     max_tokens: 8192,
     messages: [
@@ -522,32 +692,56 @@ async function requestOpenAICompatible(
       { role: 'user', content: prompt },
     ],
   };
-  if (expectJson && label !== 'Hugging Face') {
+  if (expectJson && includeResponseFormat && label !== 'Hugging Face') {
     body.response_format = { type: 'json_object' };
   }
   const response = await fetch(`${base}/chat/completions`, {
     method: 'POST',
-    signal: abortSignal(),
+    signal: abortSignal(callTimeoutMs),
     headers,
     body: JSON.stringify(body),
   });
   if (!response.ok) {
     const detail = await extractHttpErrorDetail(response);
+    // Some OpenRouter :free or NIM models reject response_format: { type: 'json_object' } with 400.
+    // Retry once without response_format so the model can still return JSON per the prompt instructions.
+    if (
+      response.status === 400 &&
+      expectJson &&
+      includeResponseFormat &&
+      /response_format|json_object|json_schema|not supported|unsupported/i.test(detail)
+    ) {
+      return requestOpenAICompatible(
+        base,
+        key,
+        model,
+        prompt,
+        label,
+        expectJson,
+        systemInstruction,
+        providerKey,
+        callTimeoutMs,
+        false,
+      );
+    }
     const msg = detail ? `${label} returned HTTP ${response.status}: ${detail}` : `${label} returned HTTP ${response.status}`;
     throw new ProviderHttpError(msg, response.status, classifyStatus(response.status, detail), {
       provider: providerKey,
       retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after')),
     });
   }
-  const data = await response.json() as {
+  const parsed = await parseProviderJson<{
     choices?: Array<{ message?: { content?: unknown } }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number };
-  };
-  const text = extractMessageContent(data.choices?.[0]?.message?.content);
+  }>(response, label, providerKey);
+  const text = '__sseText' in parsed
+    ? stripThinkingTags(parsed.__sseText)
+    : extractMessageContent(parsed.choices?.[0]?.message?.content);
   if (!text) throw new ProviderHttpError(`${label} returned an empty response`, 502, 'upstream', { provider: providerKey });
+  const usage = '__sseText' in parsed ? undefined : parsed.usage;
   return {
     value: expectJson ? extractFirstJson(text) : text,
-    usage: data.usage ? { promptTokens: data.usage.prompt_tokens, completionTokens: data.usage.completion_tokens } : undefined,
+    usage: usage ? { promptTokens: usage.prompt_tokens, completionTokens: usage.completion_tokens } : undefined,
   };
 }
 
@@ -555,10 +749,12 @@ async function requestCohereChat(
   prompt: string,
   expectJson: boolean,
   systemInstruction: string,
+  callTimeoutMs = timeoutMs,
 ): Promise<{ value: unknown; usage?: { promptTokens?: number; completionTokens?: number } }> {
   const model = process.env.COHERE_CHAT_MODEL || 'command-a-03-2025';
   const body: Record<string, unknown> = {
     model,
+    stream: false,
     messages: [
       { role: 'system', content: systemInstruction },
       { role: 'user', content: prompt },
@@ -568,10 +764,11 @@ async function requestCohereChat(
   if (expectJson) body.response_format = { type: 'json_object' };
   const response = await fetch('https://api.cohere.com/v2/chat', {
     method: 'POST',
-    signal: abortSignal(),
+    signal: abortSignal(callTimeoutMs),
     headers: {
-      authorization: `Bearer ${process.env.COHERE_API_KEY}`,
+      authorization: `Bearer ${(process.env.COHERE_API_KEY || '').trim()}`,
       'content-type': 'application/json',
+      accept: 'application/json',
     },
     body: JSON.stringify(body),
   });
@@ -583,16 +780,19 @@ async function requestCohereChat(
       retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after')),
     });
   }
-  const data = await response.json() as {
+  const parsed = await parseProviderJson<{
     message?: { content?: Array<{ type?: string; text?: string }> };
     usage?: { billed_units?: { input_tokens?: number; output_tokens?: number } };
-  };
-  const text = data.message?.content?.map(c => c.text || '').join('').trim() || '';
+  }>(response, 'Cohere', 'cohere');
+  const text = '__sseText' in parsed
+    ? stripThinkingTags(parsed.__sseText)
+    : stripThinkingTags(parsed.message?.content?.map(c => c.text || '').join('') || '');
   if (!text) throw new ProviderHttpError('Cohere returned an empty response', 502, 'upstream', { provider: 'cohere' });
+  const usage = '__sseText' in parsed ? undefined : parsed.usage;
   return {
     value: expectJson ? extractFirstJson(text) : text,
-    usage: data.usage?.billed_units
-      ? { promptTokens: data.usage.billed_units.input_tokens, completionTokens: data.usage.billed_units.output_tokens }
+    usage: usage?.billed_units
+      ? { promptTokens: usage.billed_units.input_tokens, completionTokens: usage.billed_units.output_tokens }
       : undefined,
   };
 }
@@ -600,7 +800,13 @@ async function requestCohereChat(
 interface ProviderAdapter {
   name: string;
   isConfigured: () => boolean;
-  invoke: (prompt: string, expectJson: boolean, systemInstruction: string) => Promise<{
+  invoke: (
+    prompt: string,
+    expectJson: boolean,
+    systemInstruction: string,
+    callTimeoutMs?: number,
+    thinkingLevel?: 'low' | 'medium' | 'high' | 'xhigh',
+  ) => Promise<{
     value: unknown;
     usage?: { promptTokens?: number; completionTokens?: number };
   }>;
@@ -610,17 +816,19 @@ const providerAdapters: Record<string, ProviderAdapter> = {
   gemini: {
     name: 'gemini',
     isConfigured: () => Boolean(process.env.GEMINI_API_KEY),
-    invoke: (prompt, expectJson, systemInstruction) => requestGemini(prompt, expectJson, systemInstruction),
+    invoke: (prompt, expectJson, systemInstruction, callTimeoutMs, thinkingLevel) =>
+      requestGemini(prompt, expectJson, systemInstruction, callTimeoutMs, thinkingLevel),
   },
   mistral: {
     name: 'mistral',
     isConfigured: () => Boolean(process.env.MISTRAL_API_KEY),
-    invoke: (prompt, expectJson, systemInstruction) => requestMistral(prompt, expectJson, systemInstruction),
+    invoke: (prompt, expectJson, systemInstruction, callTimeoutMs) =>
+      requestMistral(prompt, expectJson, systemInstruction, callTimeoutMs),
   },
   groq: {
     name: 'groq',
     isConfigured: () => Boolean(process.env.GROQ_API_KEY),
-    invoke: (prompt, expectJson, systemInstruction) =>
+    invoke: (prompt, expectJson, systemInstruction, callTimeoutMs) =>
       requestOpenAICompatible(
         'https://api.groq.com/openai/v1',
         process.env.GROQ_API_KEY!,
@@ -630,12 +838,13 @@ const providerAdapters: Record<string, ProviderAdapter> = {
         expectJson,
         systemInstruction,
         'groq',
+        callTimeoutMs,
       ),
   },
   openrouter: {
     name: 'openrouter',
     isConfigured: () => Boolean(process.env.OPENROUTER_API_KEY),
-    invoke: (prompt, expectJson, systemInstruction) => {
+    invoke: (prompt, expectJson, systemInstruction, callTimeoutMs) => {
       const model = process.env.OPENROUTER_MODEL || 'google/gemma-3-4b-it:free';
       if (!model.endsWith(':free')) {
         throw new ProviderHttpError('OpenRouter model must end in :free.', 400, 'bad_request', { provider: 'openrouter' });
@@ -649,13 +858,14 @@ const providerAdapters: Record<string, ProviderAdapter> = {
         expectJson,
         systemInstruction,
         'openrouter',
+        callTimeoutMs,
       );
     },
   },
   nvidia: {
     name: 'nvidia',
     isConfigured: () => Boolean(process.env.NVIDIA_API_KEY),
-    invoke: (prompt, expectJson, systemInstruction) =>
+    invoke: (prompt, expectJson, systemInstruction, callTimeoutMs) =>
       requestOpenAICompatible(
         'https://integrate.api.nvidia.com/v1',
         process.env.NVIDIA_API_KEY!,
@@ -665,12 +875,13 @@ const providerAdapters: Record<string, ProviderAdapter> = {
         expectJson,
         systemInstruction,
         'nvidia',
+        callTimeoutMs,
       ),
   },
   huggingface: {
     name: 'huggingface',
     isConfigured: () => Boolean(hfToken()),
-    invoke: (prompt, expectJson, systemInstruction) =>
+    invoke: (prompt, expectJson, systemInstruction, callTimeoutMs) =>
       requestOpenAICompatible(
         'https://router.huggingface.co/v1',
         hfToken(),
@@ -680,12 +891,14 @@ const providerAdapters: Record<string, ProviderAdapter> = {
         expectJson,
         systemInstruction,
         'huggingface',
+        callTimeoutMs,
       ),
   },
   cohere: {
     name: 'cohere',
     isConfigured: () => Boolean(process.env.COHERE_API_KEY),
-    invoke: (prompt, expectJson, systemInstruction) => requestCohereChat(prompt, expectJson, systemInstruction),
+    invoke: (prompt, expectJson, systemInstruction, callTimeoutMs) =>
+      requestCohereChat(prompt, expectJson, systemInstruction, callTimeoutMs),
   },
 };
 
@@ -694,6 +907,7 @@ async function callProvider(
   prompt: string,
   expectJson = true,
   systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.',
+  options?: { callTimeoutMs?: number; thinkingLevel?: 'low' | 'medium' | 'high' | 'xhigh'; maxAttempts?: number },
 ): Promise<unknown> {
   const adapter = providerAdapters[provider];
   if (!adapter || !adapter.isConfigured()) {
@@ -701,8 +915,12 @@ async function callProvider(
   }
   const safePrompt = redactPersonalData(prompt);
   const startedAt = Date.now();
+  const callTimeoutMs = options?.callTimeoutMs ?? perCallTimeoutCapMs();
   try {
-    const result = await withRetry(() => adapter.invoke(safePrompt, expectJson, systemInstruction));
+    const result = await withRetry(
+      () => adapter.invoke(safePrompt, expectJson, systemInstruction, callTimeoutMs, options?.thinkingLevel),
+      options?.maxAttempts ?? 2,
+    );
     recordProviderSuccess(provider, Date.now() - startedAt, result.usage);
     return result.value;
   } catch (error) {
@@ -720,21 +938,40 @@ async function runStructuredPrompt<T>(
   parseFn: (raw: unknown) => T,
   systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.',
   preferredProviders: readonly string[] = [],
+  options?: { thinkingLevel?: 'low' | 'medium' | 'high' | 'xhigh' },
 ): Promise<{ data: T; provider: string }> {
   const configured = orderAvailableProviders([...preferredProviders, ...providerOrder()]);
   if (configured.length === 0) {
     throw new Error('No AI provider is configured. Add a provider key (e.g. GEMINI_API_KEY or MISTRAL_API_KEY) to your server environment.');
   }
+  const deadlineAt = Date.now() + totalRequestBudgetMs();
   const failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }> = [];
   for (const provider of configured) {
+    const remainingBeforeProvider = deadlineAt - Date.now();
+    if (remainingBeforeProvider < 2_500) {
+      failures.push({
+        provider,
+        status: 504,
+        category: 'timeout',
+        message: 'skipped because the server request time budget was nearly exhausted',
+      });
+      break;
+    }
     let validationFeedback = '';
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs < 2_000) break;
+      const callTimeoutMs = Math.min(perCallTimeoutCapMs(), remainingMs);
       const requestPrompt = attempt === 0
         ? prompt
         : `${prompt}\n\nYour previous response did not pass validation. Correct these issues and return the complete JSON again:\n${validationFeedback}`;
       let raw: unknown;
       try {
-        raw = await callProvider(provider, requestPrompt, true, systemInstruction);
+        raw = await callProvider(provider, requestPrompt, true, systemInstruction, {
+          callTimeoutMs,
+          thinkingLevel: options?.thinkingLevel,
+          maxAttempts: configured.length > 1 && isVercelRuntime() ? 1 : 2,
+        });
       } catch (error) {
         if (attempt === 0 && error instanceof ProviderHttpError && error.category === 'validation') {
           validationFeedback = error.message.slice(0, 800);
@@ -835,9 +1072,19 @@ export async function answerQuestion(input: { question: string; topic: string; g
   const systemInstruction = 'You are StudyStein Tutor, a clear, patient educator. Explain concepts clearly in plain text without inventing sources.';
   const failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }> = [];
 
+  const deadlineAt = Date.now() + totalRequestBudgetMs();
   for (const provider of configured) {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs < 2_500) {
+      failures.push({ provider, status: 504, category: 'timeout', message: 'skipped due to server request time budget' });
+      break;
+    }
     try {
-      const value = await callProvider(provider, prompt, false, systemInstruction);
+      const callTimeoutMs = Math.min(perCallTimeoutCapMs(), remainingMs);
+      const value = await callProvider(provider, prompt, false, systemInstruction, {
+        callTimeoutMs,
+        maxAttempts: configured.length > 1 && isVercelRuntime() ? 1 : 2,
+      });
       if (typeof value === 'string' && value.trim()) return { text: value.trim(), provider };
       if (typeof value === 'object' && value !== null && 'text' in value) {
         const text = String((value as { text: unknown }).text).trim();
@@ -1002,6 +1249,7 @@ If the problem is ambiguous, make that explicit in the restatement and ask for c
     },
     'You are a careful school tutor. Preserve the learner’s exact givens, flag ambiguity, and guide with progressive hints without solving the problem.',
     ['gemini'],
+    { thinkingLevel: 'high' },
   );
   return { visualization: data, provider };
 }

@@ -25,7 +25,7 @@ import {
   X,
   Youtube,
 } from 'lucide-react';
-import { api, apiBlob, setAuthToken } from './api';
+import { api, apiBlob, setAuthRefresher, setAuthToken } from './api';
 import type { ExportItem, Format, Lesson, Material, Project, WorkspaceRole } from './types';
 import { AdminWorkspace } from './components/AdminWorkspace';
 const StudentWorkspace = lazy(() => import('./components/StudentWorkspace').then(module => ({ default: module.StudentWorkspace })));
@@ -167,7 +167,42 @@ export default function App() {
   }, [authStatus]);
 
   useEffect(() => {
+    setAuthRefresher(async () => {
+      try {
+        const refreshed = await api<{ accessToken: string; user: { userId: string; email: string; role: WorkspaceRole } }>('/api/auth/refresh', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'StudyStein' },
+        });
+        setAuthStatus({ authEnabled: true, authenticated: true, user: refreshed.user });
+        return refreshed.accessToken;
+      } catch {
+        setAuthStatus(prev => ({ ...prev, authenticated: false, user: null }));
+        setAuthModalOpen(prev => prev || true);
+        return null;
+      }
+    });
+    return () => setAuthRefresher(null);
+  }, []);
+
+  useEffect(() => {
     const rawHash = window.location.hash;
+    const rawSearch = window.location.search;
+    const searchParams = new URLSearchParams(rawSearch);
+    const queryError = searchParams.get('error_description');
+    if (queryError && !didCheckHashRef.current) {
+      didCheckHashRef.current = true;
+      searchParams.delete('error_description');
+      searchParams.delete('error');
+      searchParams.delete('error_code');
+      const nextSearch = searchParams.toString();
+      window.history.replaceState(null, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${rawHash}`);
+      setAuthError(queryError.replace(/\+/g, ' '));
+      setAuthModalOpen(true);
+      void refreshData();
+      return;
+    }
+
     if (rawHash && !didCheckHashRef.current && (rawHash.includes('access_token=') || rawHash.includes('error_description='))) {
       didCheckHashRef.current = true;
       const hashParams = new URLSearchParams(rawHash.replace(/^#/, ''));
@@ -193,6 +228,7 @@ export default function App() {
               body: JSON.stringify({ accessToken, ...(refreshToken ? { refreshToken } : {}) }),
             });
             resetWorkspaceState();
+            setError('');
             setAuthToken(verified.accessToken);
             setAuthStatus({ authEnabled: true, authenticated: true, user: verified.user });
             setWorkspaceRole(verified.user.role);
@@ -200,6 +236,7 @@ export default function App() {
             setAuthError('');
             setAuthNotice('');
             setShowResendConfirmation(false);
+            didTryRefreshRef.current = false;
             setNotice(`Email verified! Signed in as ${verified.user.email}.`);
             await refreshData();
           } catch (e) {
@@ -399,6 +436,7 @@ export default function App() {
     ev.preventDefault();
     setAuthBusy(true);
     setError('');
+    setNotice('');
     setAuthError('');
     setAuthNotice('');
     const normalizedEmail = authEmail.trim().toLowerCase();
@@ -416,6 +454,7 @@ export default function App() {
         setWorkspaceRole(res.user.role);
         setAuthModalOpen(false);
         setShowResendConfirmation(false);
+        didTryRefreshRef.current = false;
         setNotice(`Signed in as ${res.user.email}.`);
         await refreshData();
       } else {
@@ -438,6 +477,7 @@ export default function App() {
           setWorkspaceRole(res.user.role);
           setAuthModalOpen(false);
           setShowResendConfirmation(false);
+          didTryRefreshRef.current = false;
           setNotice(`Account created for ${res.user.email}.`);
           await refreshData();
         } else {
@@ -458,12 +498,17 @@ export default function App() {
     }
   };
 
-  const signOut = () => {
-    void api('/api/auth/signout', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'X-Requested-With': 'StudyStein' },
-    }).catch(() => {});
+  const signOut = async () => {
+    try {
+      await api('/api/auth/signout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'StudyStein' },
+      });
+    } catch {
+      // Proceed with local sign-out even if server revocation fails.
+    }
+    didTryRefreshRef.current = true;
     setAuthToken(null);
     resetWorkspaceState();
     setError('');
@@ -472,8 +517,9 @@ export default function App() {
     setShowResendConfirmation(false);
     setAuthStatus(prev => ({ ...prev, authenticated: false, user: null }));
     setAuthMode('signin');
+    setAuthModalOpen(true);
     setNotice('Signed out of cloud session.');
-    void refreshData();
+    await refreshData();
   };
 
   const availableRoles: WorkspaceRole[] = !authStatus.authEnabled
@@ -620,7 +666,7 @@ export default function App() {
             </span>
             {authStatus.authEnabled && (
               authStatus.authenticated ? (
-                <button type="button" className="secondary-btn" onClick={signOut} title="Sign out">
+                <button type="button" className="secondary-btn" onClick={() => void signOut()} title="Sign out">
                   <LogOut size={14} /> Sign out
                 </button>
               ) : (
@@ -844,7 +890,7 @@ export default function App() {
               <section className="panel setup-card">
                 <h2>Connect your providers privately</h2>
                 <p>Copy <code>.env.example</code> to <code>.env</code> locally (or configure Environment Variables in Vercel), then restart StudyStein. No API keys are ever shipped to the client bundle.</p>
-                <pre>{`GEMINI_API_KEY=...\nGROQ_API_KEY=...\nOPENROUTER_API_KEY=...\nMISTRAL_API_KEY=...\nNVIDIA_API_KEY=...\nHF_TOKEN=...\nCOHERE_API_KEY=...\nYOUTUBE_API_KEY=...\nELEVENLABS_API_KEY=...\nDEEPGRAM_API_KEY=...\nRESEND_API_KEY=...\nSENTRY_DSN=...\nSUPABASE_URL=...\nSUPABASE_ANON_KEY=...`}</pre>
+                <pre>{`GEMINI_API_KEY=...\nGEMINI_MODEL=gemini-helium\nGROQ_API_KEY=...\nOPENROUTER_API_KEY=...\nMISTRAL_API_KEY=...\nNVIDIA_API_KEY=...\nHF_TOKEN=...\nCOHERE_API_KEY=...\nYOUTUBE_API_KEY=...\nELEVENLABS_API_KEY=...\nDEEPGRAM_API_KEY=...\nRESEND_API_KEY=...\nSENTRY_DSN=...\nSUPABASE_URL=...\nSUPABASE_ANON_KEY=...\nSUPABASE_SERVICE_ROLE_KEY=...\nTEACHER_SIGNUP_CODE=...`}</pre>
                 <button className="secondary-btn" onClick={() => void refreshData()}><RefreshCw size={15} /> Refresh connection status</button>
               </section>
 

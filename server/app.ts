@@ -65,6 +65,7 @@ import {
 } from './providers.js';
 import { captureServerError } from './sentry.js';
 import {
+  createSupabaseAnonClient,
   createSupabaseDownloadUrl,
   downloadFromSupabaseStorage,
   getSupabaseAdmin,
@@ -130,15 +131,100 @@ app.use(
     },
   }),
 );
+const allowedOrigins = appOrigin
+  ? [appOrigin.trim().replace(/\/+$/, ''), 'http://localhost:3000', 'http://127.0.0.1:3000']
+  : null;
+
 app.use(
   cors({
-    origin: appOrigin ? [appOrigin, 'http://localhost:3000', 'http://127.0.0.1:3000'] : true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE'],
-    credentials: false,
+    origin: (origin, callback) => {
+      if (!origin || !allowedOrigins) return callback(null, true);
+      if (allowedOrigins.includes(origin.replace(/\/+$/, ''))) return callback(null, true);
+      return callback(null, false);
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+    credentials: true,
     maxAge: 600,
   }),
 );
 app.use(express.json({ limit: '1mb' }));
+
+function scrubResponseMessage(input: unknown): string {
+  const raw = typeof input === 'string' && input.trim() ? input.trim() : 'Request failed.';
+  return raw
+    .replace(/(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}|hf_[0-9A-Za-z_-]{20,}|nvapi-[0-9A-Za-z_-]{20,}|re_[0-9A-Za-z_-]{20,}|sb_secret_[0-9A-Za-z_-]+|eyJ[0-9A-Za-z_.-]{20,})/g, '[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]')
+    .slice(0, 600);
+}
+
+function defaultErrorCodeForStatus(status: number): string {
+  if (status === 400) return 'BAD_REQUEST';
+  if (status === 401) return 'UNAUTHORIZED';
+  if (status === 403) return 'FORBIDDEN';
+  if (status === 404) return 'NOT_FOUND';
+  if (status === 409) return 'CONFLICT';
+  if (status === 413) return 'PAYLOAD_TOO_LARGE';
+  if (status === 422) return 'UNPROCESSABLE_ENTITY';
+  if (status === 429) return 'RATE_LIMITED';
+  if (status === 503) return 'SERVICE_UNAVAILABLE';
+  if (status === 504) return 'TIMEOUT';
+  if (status >= 500) return 'INTERNAL_ERROR';
+  return 'REQUEST_FAILED';
+}
+
+// Guarantee every /api JSON response uses the consistent envelope:
+// Success: { success: true, data: ..., error: null }
+// Failure: { success: false, data: null, error: { message, code } }
+app.use('/api', (_req, res, next) => {
+  const originalJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    if (!res.headersSent) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    }
+    const isEnvelope =
+      typeof body === 'object' &&
+      body !== null &&
+      typeof (body as { success?: unknown }).success === 'boolean' &&
+      'data' in body &&
+      'error' in body;
+    if (isEnvelope) {
+      return originalJson(body);
+    }
+    if (res.statusCode >= 400) {
+      const obj = (typeof body === 'object' && body !== null ? body : {}) as {
+        error?: unknown;
+        message?: unknown;
+        code?: unknown;
+      };
+      const rawError = obj.error;
+      const message =
+        rawError && typeof rawError === 'object' && 'message' in rawError
+          ? scrubResponseMessage((rawError as { message?: unknown }).message)
+          : scrubResponseMessage(rawError ?? obj.message ?? `Request failed (${res.statusCode})`);
+      const codeRaw =
+        rawError && typeof rawError === 'object' && 'code' in rawError
+          ? (rawError as { code?: unknown }).code
+          : obj.code;
+      const code =
+        typeof codeRaw === 'string' && codeRaw.trim()
+          ? codeRaw.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_')
+          : defaultErrorCodeForStatus(res.statusCode);
+      return originalJson({
+        success: false,
+        data: null,
+        error: { message, code },
+      });
+    }
+    return originalJson({
+      success: true,
+      data: body ?? null,
+      error: null,
+    });
+  }) as typeof res.json;
+  next();
+});
+
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: 'draft-7', legacyHeaders: false }));
 
 const generateLimiter = rateLimit({
@@ -215,7 +301,21 @@ function isProviderConfigurationError(error: unknown) {
 function statusForAiError(error: unknown): number {
   if (error instanceof ProviderExhaustedError) return error.httpStatus;
   if (isProviderConfigurationError(error)) return 503;
+  if (error && typeof error === 'object' && 'status' in error && typeof (error as { status: unknown }).status === 'number') {
+    const s = (error as { status: number }).status;
+    if (s >= 400 && s <= 599) return s;
+  }
   return 502;
+}
+
+function codeForAiError(error: unknown): string {
+  const status = statusForAiError(error);
+  if (isProviderConfigurationError(error)) return 'PROVIDER_NOT_CONFIGURED';
+  if (status === 429) return 'RATE_LIMITED';
+  if (status === 504) return 'PROVIDER_TIMEOUT';
+  if (status === 503) return 'PROVIDER_UNAVAILABLE';
+  if (status === 400) return 'BAD_REQUEST';
+  return 'AI_PROVIDER_ERROR';
 }
 
 async function getRequestAuth(req: express.Request) {
@@ -260,14 +360,14 @@ function setRefreshCookie(req: express.Request, res: express.Response, token: st
 }
 
 function clearRefreshCookie(req: express.Request, res: express.Response) {
-  if (!requestIsHttps(req)) return;
-  res.clearCookie(REFRESH_COOKIE_NAME, {
+  const base = {
     httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    partitioned: true,
     path: '/api/auth',
-  });
+  };
+  res.clearCookie(REFRESH_COOKIE_NAME, { ...base, secure: true, sameSite: 'none', partitioned: true });
+  if (!requestIsHttps(req)) {
+    res.clearCookie(REFRESH_COOKIE_NAME, { ...base, sameSite: 'lax' });
+  }
 }
 
 function verifyCookieMutationOrigin(req: express.Request): boolean {
@@ -1015,10 +1115,10 @@ app.post('/api/auth/signup', authLimiter, async (req, res) => {
     }
   }
 
-  const anon = getSupabaseAnon();
-  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+  const anon = createSupabaseAnonClient() || getSupabaseAnon();
+  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.', code: 'AUTH_NOT_CONFIGURED' });
   const admin = getSupabaseAdmin();
-  if (!admin) return res.status(503).json({ error: 'Supabase server credentials are required to create an account profile.' });
+  if (!admin) return res.status(503).json({ error: 'Supabase server credentials are required to create an account profile.', code: 'MISSING_SERVICE_KEY' });
 
   const emailRedirectTo = resolveEmailRedirectUrl(req);
   try {
@@ -1129,8 +1229,8 @@ app.post('/api/auth/resend-confirmation', authLimiter, async (req, res) => {
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Enter a valid email address.' });
 
-  const anon = getSupabaseAnon();
-  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+  const anon = createSupabaseAnonClient() || getSupabaseAnon();
+  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.', code: 'AUTH_NOT_CONFIGURED' });
 
   const emailRedirectTo = resolveEmailRedirectUrl(req);
   try {
@@ -1231,8 +1331,8 @@ app.post('/api/auth/signin', authLimiter, async (req, res) => {
   }).safeParse(req.body);
   if (!body.success) return res.status(400).json({ error: 'Provide email and password.' });
 
-  const anon = getSupabaseAnon();
-  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+  const anon = createSupabaseAnonClient() || getSupabaseAnon();
+  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.', code: 'AUTH_NOT_CONFIGURED' });
 
   try {
     const { data, error } = await anon.auth.signInWithPassword({
@@ -1311,13 +1411,13 @@ app.post('/api/auth/refresh', authLimiter, async (req, res) => {
   const cookies = parseCookieHeader(req.headers.cookie);
   const refreshToken = cookies[REFRESH_COOKIE_NAME];
   if (!refreshToken) return res.status(401).json({ error: 'No active session.' });
-  const anon = getSupabaseAnon();
-  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.' });
+  const anon = createSupabaseAnonClient() || getSupabaseAnon();
+  if (!anon) return res.status(503).json({ error: 'Supabase Auth is not configured on this server.', code: 'AUTH_NOT_CONFIGURED' });
   try {
     const { data, error } = await anon.auth.refreshSession({ refresh_token: refreshToken });
     if (error || !data.session || !data.user) {
       clearRefreshCookie(req, res);
-      return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return res.status(401).json({ error: 'Session expired. Please sign in again.', code: 'SESSION_EXPIRED' });
     }
     let role: 'student' | 'teacher' | 'admin' = 'student';
     const admin = getSupabaseAdmin();
@@ -1338,13 +1438,19 @@ app.post('/api/auth/refresh', authLimiter, async (req, res) => {
     });
   } catch (error) {
     void captureServerError(error, { route: '/api/auth/refresh' });
-    res.status(502).json({ error: 'Session refresh failed. Please sign in again.' });
+    res.status(502).json({ error: 'Session refresh failed. Please sign in again.', code: 'REFRESH_FAILED' });
   }
 });
 
-app.post('/api/auth/signout', (req, res) => {
+app.post('/api/auth/signout', async (req, res) => {
   if (!verifyCookieMutationOrigin(req)) {
-    return res.status(403).json({ error: 'Sign-out rejected due to origin mismatch.' });
+    return res.status(403).json({ error: 'Sign-out rejected due to origin mismatch.', code: 'ORIGIN_MISMATCH' });
+  }
+  const authHeader = req.headers.authorization;
+  const accessToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const admin = getSupabaseAdmin();
+  if (accessToken && admin?.auth?.admin?.signOut) {
+    await admin.auth.admin.signOut(accessToken, 'local').catch(() => {});
   }
   clearRefreshCookie(req, res);
   res.json({ ok: true });
@@ -2447,6 +2553,11 @@ app.post('/api/share/email', async (req, res) => {
   }
 });
 
+// Never let unknown /api/* routes fall through to SPA index.html (which causes unreadable JSON errors).
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.originalUrl.split('?')[0]}`, code: 'NOT_FOUND' });
+});
+
 // Serve built client when running standalone Node server (non-Vercel)
 if (!isVercel) {
   const thisFile = fileURLToPath(import.meta.url);
@@ -2461,7 +2572,38 @@ if (!isVercel) {
 
 app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   void captureServerError(error, { route: 'express-error-middleware' });
-  const message = errorMessage(error);
-  const status = message.toLowerCase().includes('file too large') ? 413 : 400;
-  res.status(status).json({ error: message.slice(0, 500) });
+  const errObj = error as { statusCode?: unknown; status?: unknown; code?: unknown; type?: unknown } | null;
+  const rawMessage = errorMessage(error);
+  const lower = rawMessage.toLowerCase();
+  let status = 500;
+  if (typeof errObj?.statusCode === 'number' && errObj.statusCode >= 400 && errObj.statusCode <= 599) {
+    status = errObj.statusCode;
+  } else if (typeof errObj?.status === 'number' && errObj.status >= 400 && errObj.status <= 599) {
+    status = errObj.status;
+  } else if (lower.includes('file too large')) {
+    status = 413;
+  } else if (errObj?.type === 'entity.parse.failed' || error instanceof SyntaxError) {
+    status = 400;
+  } else if (lower.includes('unsupported file type')) {
+    status = 400;
+  }
+  const code =
+    typeof errObj?.code === 'string' && errObj.code.trim()
+      ? errObj.code
+      : status === 400 && error instanceof SyntaxError
+        ? 'INVALID_JSON'
+        : defaultErrorCodeForStatus(status);
+  const safeMessage =
+    status === 400 && (errObj?.type === 'entity.parse.failed' || error instanceof SyntaxError)
+      ? 'Invalid JSON in request body.'
+      : status >= 500 && !code.startsWith('PROFILE_') && !code.startsWith('MISSING_') && !code.startsWith('INVALID_SERVICE') && !code.startsWith('MISCONFIGURED_')
+        ? scrubResponseMessage(codeForAiError(error) === 'PROVIDER_TIMEOUT' ? rawMessage : 'An unexpected server error occurred. Please try again.')
+        : scrubResponseMessage(rawMessage);
+  if (res.headersSent) return;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.status(status).json({
+    success: false,
+    data: null,
+    error: { message: safeMessage, code },
+  });
 });

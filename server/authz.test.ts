@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   signInWithPassword: vi.fn(),
   resend: vi.fn(),
   getUser: vi.fn(),
+  adminSignOut: vi.fn(async () => ({ error: null })),
+  createSupabaseAnonClient: vi.fn(),
   upsert: vi.fn(),
   from: vi.fn(),
 }));
@@ -23,8 +25,9 @@ vi.mock('./supabase.js', () => ({
   supabaseStatus: mocks.supabaseStatus,
   resolveAuthContext: mocks.resolveAuthContext,
   supabaseListProjects: mocks.supabaseListProjects,
+  createSupabaseAnonClient: () => mocks.createSupabaseAnonClient(),
   getSupabaseAnon: () => ({ auth: { signUp: mocks.signUp, signInWithPassword: mocks.signInWithPassword, resend: mocks.resend, getUser: mocks.getUser } }),
-  getSupabaseAdmin: () => ({ auth: { getUser: mocks.getUser }, from: mocks.from }),
+  getSupabaseAdmin: () => ({ auth: { getUser: mocks.getUser, admin: { signOut: mocks.adminSignOut } }, from: mocks.from }),
   createSupabaseDownloadUrl: vi.fn(),
   downloadFromSupabaseStorage: vi.fn(async () => null),
   supabaseDeleteProject: vi.fn(async () => true),
@@ -171,6 +174,16 @@ describe('authorization gates and teacher signup', () => {
     mocks.signInWithPassword.mockReset();
     mocks.resend.mockReset();
     mocks.getUser.mockReset();
+    mocks.adminSignOut.mockClear();
+    mocks.createSupabaseAnonClient.mockReset();
+    mocks.createSupabaseAnonClient.mockImplementation(() => ({
+      auth: {
+        signUp: mocks.signUp,
+        signInWithPassword: mocks.signInWithPassword,
+        resend: mocks.resend,
+        getUser: mocks.getUser,
+      },
+    }));
     delete process.env.TEACHER_SIGNUP_CODE;
   });
 
@@ -184,7 +197,12 @@ describe('authorization gates and teacher signup', () => {
       },
       ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
     });
-    return { response, body: await response.json() as Record<string, unknown> };
+    const envelope = await response.json() as {
+      success: boolean;
+      data: Record<string, unknown> | null;
+      error: { message: string; code: string } | null;
+    };
+    return { response, envelope, body: (envelope.data ?? {}) as Record<string, unknown> };
   }
 
   const signupTeacher = (teacherCode?: string) => send('/api/auth/signup', {
@@ -435,8 +453,9 @@ describe('authorization gates and teacher signup', () => {
       body: { email: 'newstudent@example.test', password: 'valid-password' },
     });
     expect(res.response.status).toBe(403);
-    expect(res.body.code).toBe('email_not_confirmed');
-    expect(String(res.body.error)).toContain('Resend verification email');
+    expect(res.envelope.success).toBe(false);
+    expect(res.envelope.error?.code).toBe('EMAIL_NOT_CONFIRMED');
+    expect(String(res.envelope.error?.message)).toContain('Resend verification email');
   });
 
   it('maps Supabase free-tier email rate limit errors to 429 during signup and resend', async () => {
@@ -449,7 +468,8 @@ describe('authorization gates and teacher signup', () => {
       body: { email: 'student@example.test', password: 'valid-password', role: 'student' },
     });
     expect(signupRes.response.status).toBe(429);
-    expect(signupRes.body.code).toBe('rate_limited');
+    expect(signupRes.envelope.success).toBe(false);
+    expect(signupRes.envelope.error?.code).toBe('RATE_LIMITED');
 
     mocks.resend.mockResolvedValueOnce({ error: { message: 'over_email_send_rate_limit' } });
     const resendRateRes = await send('/api/auth/resend-confirmation', {
@@ -464,6 +484,7 @@ describe('authorization gates and teacher signup', () => {
       body: { email: 'student@example.test' },
     });
     expect(resendOkRes.response.status).toBe(200);
+    expect(resendOkRes.envelope.success).toBe(true);
     expect(resendOkRes.body.ok).toBe(true);
   });
 
@@ -543,5 +564,78 @@ describe('authorization gates and teacher signup', () => {
     expect(response.status).toBe(201);
     expect((body.user as { role: string }).role).toBe('admin');
     expect(mocks.profiles.get('existing-admin-id')).toBe('admin');
+  });
+
+  it('isolates per-request auth clients and revokes session tokens on sign-out during account switching', async () => {
+    mocks.resolveAuthContext.mockImplementation(async (req: { headers: { authorization?: string } }) => {
+      const token = req.headers.authorization?.replace(/^Bearer /, '');
+      if (token === 'token-student-1') return { userId: 'student-1', email: 's1@example.test', role: 'student' };
+      if (token === 'token-student-2') return { userId: 'student-2', email: 's2@example.test', role: 'student' };
+      return null;
+    });
+    mocks.supabaseListProjects.mockImplementation(async (userId: string) => [
+      { id: `p-${userId}`, owner_id: userId, title: `Owned by ${userId}` },
+    ]);
+
+    mocks.signInWithPassword.mockResolvedValueOnce({
+      data: { user: { id: 'student-1', email: 's1@example.test' }, session: { access_token: 'token-student-1' } },
+      error: null,
+    });
+    const login1 = await send('/api/auth/signin', {
+      method: 'POST',
+      body: { email: 's1@example.test', password: 'password-1' },
+    });
+    expect(login1.response.status).toBe(200);
+    expect(login1.envelope.success).toBe(true);
+    expect((await send('/api/projects', { token: 'token-student-1' })).body.projects).toEqual([
+      { id: 'p-student-1', owner_id: 'student-1', title: 'Owned by student-1' },
+    ]);
+
+    const signOutRes = await send('/api/auth/signout', {
+      method: 'POST',
+      token: 'token-student-1',
+      headers: { 'x-requested-with': 'StudyStein' },
+    });
+    expect(signOutRes.response.status).toBe(200);
+    expect(signOutRes.envelope.success).toBe(true);
+    expect(mocks.adminSignOut).toHaveBeenCalledWith('token-student-1', 'local');
+
+    mocks.signInWithPassword.mockResolvedValueOnce({
+      data: { user: { id: 'student-2', email: 's2@example.test' }, session: { access_token: 'token-student-2' } },
+      error: null,
+    });
+    const login2 = await send('/api/auth/signin', {
+      method: 'POST',
+      body: { email: 's2@example.test', password: 'password-2' },
+    });
+    expect(login2.response.status).toBe(200);
+    expect(mocks.createSupabaseAnonClient).toHaveBeenCalledTimes(2);
+    expect((await send('/api/projects', { token: 'token-student-2' })).body.projects).toEqual([
+      { id: 'p-student-2', owner_id: 'student-2', title: 'Owned by student-2' },
+    ]);
+  });
+
+  it('returns the JSON error envelope for unknown /api routes and malformed JSON bodies', async () => {
+    const missing = await fetch(`${baseUrl}/api/does-not-exist`);
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get('content-type')).toContain('application/json');
+    expect(await missing.json()).toMatchObject({
+      success: false,
+      data: null,
+      error: { code: 'NOT_FOUND' },
+    });
+
+    const malformed = await fetch(`${baseUrl}/api/auth/signin`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{invalid-json',
+    });
+    expect(malformed.status).toBe(400);
+    expect(malformed.headers.get('content-type')).toContain('application/json');
+    expect(await malformed.json()).toEqual({
+      success: false,
+      data: null,
+      error: { message: 'Invalid JSON in request body.', code: 'INVALID_JSON' },
+    });
   });
 });

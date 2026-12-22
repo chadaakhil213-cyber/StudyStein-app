@@ -8,8 +8,21 @@ export interface AuthContext {
   role: 'student' | 'teacher' | 'admin';
 }
 
-let adminClient: SupabaseClient | null | undefined;
-let anonClient: SupabaseClient | null | undefined;
+let adminClient: { url: string; key: string; client: SupabaseClient } | null = null;
+let anonClient: { url: string; key: string; client: SupabaseClient } | null = null;
+
+function getEnvTrimmed(name: string): string {
+  const raw = process.env[name];
+  if (!raw) return '';
+  return raw.trim().replace(/^["']|["']$/g, '').trim();
+}
+
+function makeAuthHttpError(message: string, statusCode: number, code: string): Error & { statusCode: number; code: string } {
+  const err = new Error(message) as Error & { statusCode: number; code: string };
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
 
 function isAnonOrPublishableKey(key: string | undefined): boolean {
   if (!key) return false;
@@ -34,11 +47,10 @@ export function formatProfileDbError(
   const safeDetail = rawMessage
     .replace(/(AIza[0-9A-Za-z_-]{20,}|sb_secret_[0-9A-Za-z_-]+|eyJ[0-9A-Za-z_.-]{20,})/g, '[REDACTED]')
     .slice(0, 160);
+  const serviceKey = getEnvTrimmed('SUPABASE_SERVICE_ROLE_KEY');
+  const anonKey = getEnvTrimmed('SUPABASE_ANON_KEY');
 
-  if (isAnonOrPublishableKey(process.env.SUPABASE_SERVICE_ROLE_KEY) || (
-    Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY) &&
-    process.env.SUPABASE_SERVICE_ROLE_KEY === process.env.SUPABASE_ANON_KEY
-  )) {
+  if (isAnonOrPublishableKey(serviceKey) || (Boolean(serviceKey) && serviceKey === anonKey)) {
     return {
       status: 503,
       code: 'misconfigured_service_key',
@@ -123,11 +135,13 @@ export async function diagnoseSupabaseProfiles(): Promise<{
   code?: string;
   hint?: string;
 }> {
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!process.env.SUPABASE_URL || !serviceKey) {
+  const url = getEnvTrimmed('SUPABASE_URL');
+  const serviceKey = getEnvTrimmed('SUPABASE_SERVICE_ROLE_KEY');
+  const anonKey = getEnvTrimmed('SUPABASE_ANON_KEY');
+  if (!url || !serviceKey) {
     return { serviceKeyConfigured: false, serviceKeyLooksLikeAnonKey: false, status: 'missing_service_key', hint: 'Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.' };
   }
-  const looksAnon = isAnonOrPublishableKey(serviceKey) || serviceKey === process.env.SUPABASE_ANON_KEY;
+  const looksAnon = isAnonOrPublishableKey(serviceKey) || serviceKey === anonKey;
   if (looksAnon) {
     return {
       serviceKeyConfigured: true,
@@ -164,9 +178,9 @@ export async function diagnoseSupabaseProfiles(): Promise<{
 }
 
 export function supabaseStatus() {
-  const url = Boolean(process.env.SUPABASE_URL);
-  const anon = Boolean(process.env.SUPABASE_ANON_KEY);
-  const serviceRole = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  const url = Boolean(getEnvTrimmed('SUPABASE_URL'));
+  const anon = Boolean(getEnvTrimmed('SUPABASE_ANON_KEY'));
+  const serviceRole = Boolean(getEnvTrimmed('SUPABASE_SERVICE_ROLE_KEY'));
   return {
     configured: url && serviceRole,
     authEnabled: url && anon,
@@ -175,31 +189,51 @@ export function supabaseStatus() {
 }
 
 export function getSupabaseAdmin(): SupabaseClient | null {
-  if (adminClient !== undefined) return adminClient;
-  const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const url = getEnvTrimmed('SUPABASE_URL');
+  const key = getEnvTrimmed('SUPABASE_SERVICE_ROLE_KEY');
   if (!url || !key) {
     adminClient = null;
     return null;
   }
-  adminClient = createClient(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
+  if (adminClient && adminClient.url === url && adminClient.key === key) {
+    return adminClient.client;
+  }
+  const client = createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
-  return adminClient;
+  adminClient = { url, key, client };
+  return client;
+}
+
+/**
+ * Creates an isolated per-request Supabase anon client for stateful auth operations
+ * (signUp, signInWithPassword, refreshSession, resend) so concurrent multi-user requests
+ * on warm serverless instances never share mutable auth state.
+ */
+export function createSupabaseAnonClient(): SupabaseClient | null {
+  const url = getEnvTrimmed('SUPABASE_URL');
+  const key = getEnvTrimmed('SUPABASE_ANON_KEY');
+  if (!url || !key) return null;
+  return createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
 }
 
 export function getSupabaseAnon(): SupabaseClient | null {
-  if (anonClient !== undefined) return anonClient;
-  const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_ANON_KEY;
+  const url = getEnvTrimmed('SUPABASE_URL');
+  const key = getEnvTrimmed('SUPABASE_ANON_KEY');
   if (!url || !key) {
     anonClient = null;
     return null;
   }
-  anonClient = createClient(url, key, {
-    auth: { persistSession: false, autoRefreshToken: false },
+  if (anonClient && anonClient.url === url && anonClient.key === key) {
+    return anonClient.client;
+  }
+  const client = createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
-  return anonClient;
+  anonClient = { url, key, client };
+  return client;
 }
 
 export async function resolveAuthContext(req: express.Request): Promise<AuthContext | null> {
@@ -223,7 +257,8 @@ export async function resolveAuthContext(req: express.Request): Promise<AuthCont
       .eq('id', data.user.id)
       .maybeSingle();
     if (profileError) {
-      throw new Error('Could not verify your account profile.');
+      const formatted = formatProfileDbError(profileError, 'session');
+      throw makeAuthHttpError(formatted.error, formatted.status, formatted.code);
     }
     if (!profile) {
       let { error: createError } = await admin.from('profiles').upsert({
@@ -241,7 +276,8 @@ export async function resolveAuthContext(req: express.Request): Promise<AuthCont
         createError = retry.error;
       }
       if (createError) {
-        throw new Error('Could not initialize your account profile.');
+        const formatted = formatProfileDbError(createError, 'session');
+        throw makeAuthHttpError(formatted.error, formatted.status, formatted.code);
       }
       const { data: createdProfile, error: rereadError } = await admin
         .from('profiles')
@@ -249,7 +285,8 @@ export async function resolveAuthContext(req: express.Request): Promise<AuthCont
         .eq('id', data.user.id)
         .maybeSingle();
       if (rereadError) {
-        throw new Error('Could not verify your initialized account profile.');
+        const formatted = formatProfileDbError(rereadError, 'session');
+        throw makeAuthHttpError(formatted.error, formatted.status, formatted.code);
       }
       if (createdProfile?.role === 'teacher' || createdProfile?.role === 'admin' || createdProfile?.role === 'student') {
         role = createdProfile.role;
