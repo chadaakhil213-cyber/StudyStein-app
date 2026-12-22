@@ -46,6 +46,7 @@ import {
   interpretOrchestrationIntent,
   ProviderExhaustedError,
   providerStatus,
+  runWithRequestBudget,
 } from './ai.js';
 import { extractHeadings, extractMaterial } from './extract.js';
 import {
@@ -311,6 +312,10 @@ function statusForAiError(error: unknown): number {
 function codeForAiError(error: unknown): string {
   const status = statusForAiError(error);
   if (isProviderConfigurationError(error)) return 'PROVIDER_NOT_CONFIGURED';
+  if (error instanceof ProviderExhaustedError && error.failures.length > 0) {
+    if (error.failures.every(f => f.category === 'budget_exhausted')) return 'REQUEST_BUDGET_EXHAUSTED';
+    if (error.failures.every(f => f.category === 'invalid_response')) return 'INVALID_PROVIDER_RESPONSE';
+  }
   if (status === 429) return 'RATE_LIMITED';
   if (status === 504) return 'PROVIDER_TIMEOUT';
   if (status === 503) return 'PROVIDER_UNAVAILABLE';
@@ -632,6 +637,7 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
   const auth = await getRequestAuth(req);
   const input = parsed.data;
   try {
+    await runWithRequestBudget(async () => {
     const memory = await loadLearningMemory(input.sessionId, auth?.userId);
     const interpreted = await interpretOrchestrationIntent({
       message: input.message,
@@ -987,10 +993,11 @@ app.post('/api/orchestrate', generateLimiter, async (req, res) => {
       recentTurns: updatedMemory.recentTurns,
       capabilities: availableOrchestrationCapabilities(),
     });
+    }, { label: 'orchestrate' });
   } catch (error) {
     void captureServerError(error, { route: '/api/orchestrate' });
     const message = errorMessage(error);
-    res.status(statusForAiError(error)).json({ error: message });
+    res.status(statusForAiError(error)).json({ error: message, code: codeForAiError(error) });
   }
 });
 

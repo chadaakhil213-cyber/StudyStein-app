@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { GoogleGenAI } from '@google/genai';
 import {
   AnimationPlanSchema,
@@ -28,8 +29,102 @@ import { OrchestrationIntentSchema, redactPersonalData, type OrchestrationIntent
 const timeoutMs = 55_000;
 const isVercelRuntime = () => Boolean(process.env.VERCEL);
 const totalRequestBudgetMs = () => (isVercelRuntime() ? 46_000 : 55_000);
-const perCallTimeoutCapMs = () => (isVercelRuntime() ? 22_000 : 55_000);
+const MIN_PROVIDER_REQUEST_MS = 3_000;
+const MIN_VALIDATION_RETRY_BUDGET_MS = 8_000;
+const reservePerFallbackMs = () => (isVercelRuntime() ? 6_000 : 7_000);
+const maxPerProviderMs = () => (isVercelRuntime() ? 16_000 : 22_000);
+const maxSoleProviderMs = () => (isVercelRuntime() ? 28_000 : 40_000);
 const abortSignal = (ms = timeoutMs) => AbortSignal.timeout(Math.max(1_000, ms));
+
+export interface RequestBudget {
+  startedAt: number;
+  deadlineAt: number;
+  totalBudgetMs: number;
+  label?: string;
+}
+
+const requestBudgetStorage = new AsyncLocalStorage<RequestBudget>();
+
+export function runWithRequestBudget<T>(
+  fn: () => Promise<T>,
+  options?: { budgetMs?: number; label?: string },
+): Promise<T> {
+  const existing = requestBudgetStorage.getStore();
+  if (existing && !options?.budgetMs) {
+    return fn();
+  }
+  const now = Date.now();
+  const budgetMs = Math.max(0, options?.budgetMs ?? totalRequestBudgetMs());
+  const budget: RequestBudget = {
+    startedAt: now,
+    deadlineAt: now + budgetMs,
+    totalBudgetMs: budgetMs,
+    label: options?.label,
+  };
+  return requestBudgetStorage.run(budget, fn);
+}
+
+function getOrCreateBudget(label?: string): RequestBudget {
+  const existing = requestBudgetStorage.getStore();
+  if (existing) return existing;
+  const now = Date.now();
+  const budgetMs = totalRequestBudgetMs();
+  return {
+    startedAt: now,
+    deadlineAt: now + budgetMs,
+    totalBudgetMs: budgetMs,
+    label,
+  };
+}
+
+function remainingBudgetMs(budget: RequestBudget): number {
+  return Math.max(0, budget.deadlineAt - Date.now());
+}
+
+function allocateProviderTimeoutMs(remainingMs: number, remainingProviders: number): number {
+  if (remainingMs < MIN_PROVIDER_REQUEST_MS) return 0;
+  if (remainingProviders <= 1) {
+    return Math.min(remainingMs, maxSoleProviderMs());
+  }
+  const reserveForOthers = reservePerFallbackMs() * (remainingProviders - 1);
+  const availableWithoutStarving = remainingMs - reserveForOthers;
+  const fairFloor = Math.min(
+    remainingMs,
+    Math.max(MIN_PROVIDER_REQUEST_MS, Math.floor(remainingMs / remainingProviders)),
+  );
+  return Math.min(
+    remainingMs,
+    Math.max(fairFloor, Math.min(maxPerProviderMs(), availableWithoutStarving)),
+  );
+}
+
+async function raceWithTimeout<T>(
+  promise: Promise<T>,
+  callTimeoutMs: number,
+  label: string,
+  providerKey: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new ProviderHttpError(
+              `${label} request timed out after ${Math.max(1, Math.round(callTimeoutMs / 1000))}s`,
+              504,
+              'timeout',
+              { provider: providerKey },
+            ),
+          );
+        }, Math.max(50, callTimeoutMs));
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-helium';
 export const DEFAULT_MISTRAL_MODEL = 'mistral-small-latest';
@@ -80,7 +175,9 @@ export type ProviderErrorCategory =
   | 'bad_request'
   | 'not_found'
   | 'upstream'
-  | 'validation';
+  | 'invalid_response'
+  | 'validation'
+  | 'budget_exhausted';
 
 export class ProviderHttpError extends Error {
   status: number;
@@ -195,6 +292,11 @@ function recordProviderFailure(provider: string, error: unknown, latencyMs: numb
   } else if (category === 'auth' && rec.consecutiveFailures >= 1) {
     // Brief cooldown on auth failures to prevent hammering bad credentials on every turn
     rec.cooldownUntil = Date.now() + 30_000;
+  } else if (category === 'timeout') {
+    // Brief cooldown after timeouts so subsequent prompts try fast healthy fallbacks first
+    rec.cooldownUntil = Date.now() + Math.min(15_000 * rec.consecutiveFailures, 45_000);
+  } else if (category === 'invalid_response' && rec.consecutiveFailures >= 2) {
+    rec.cooldownUntil = Date.now() + 15_000;
   }
 }
 
@@ -252,14 +354,41 @@ export function getProviderHealth(): Record<string, {
 function orderAvailableProviders(candidates: readonly string[]): string[] {
   const now = Date.now();
   const unique = Array.from(new Set(candidates)).filter(isProviderConfigured);
-  const healthy: string[] = [];
+  const fastHealthy: string[] = [];
+  const slowHealthy: string[] = [];
   const cooling: string[] = [];
   for (const provider of unique) {
     const rec = providerHealthMap.get(provider);
-    if (rec && rec.cooldownUntil > now) cooling.push(provider);
-    else healthy.push(provider);
+    if (rec && rec.cooldownUntil > now) {
+      cooling.push(provider);
+    } else if (rec && (rec.lastErrorCategory === 'timeout' || (rec.lastLatencyMs !== null && rec.lastLatencyMs > 12_000))) {
+      slowHealthy.push(provider);
+    } else {
+      fastHealthy.push(provider);
+    }
   }
-  return [...healthy, ...cooling];
+  return [...fastHealthy, ...slowHealthy, ...cooling];
+}
+
+function logAiAttempt(entry: {
+  provider: string;
+  startedAt: number;
+  durationMs: number;
+  timeoutMs: number;
+  outcome: 'success' | 'failure' | 'skipped';
+  category: ProviderErrorCategory | 'ok';
+  status: number;
+  remainingBudgetMs: number;
+  reason?: string;
+}) {
+  const startedIso = new Date(entry.startedAt).toISOString();
+  const safeReason = entry.reason ? ` reason=${JSON.stringify(scrubSecretText(entry.reason).slice(0, 200))}` : '';
+  const line = `[StudyStein AI] provider=${entry.provider} startedAt=${startedIso} durationMs=${entry.durationMs} timeoutMs=${entry.timeoutMs} outcome=${entry.outcome} category=${entry.category} status=${entry.status} remainingBudgetMs=${Math.max(0, Math.round(entry.remainingBudgetMs))}${safeReason}`;
+  if (entry.outcome === 'success') {
+    console.info(line);
+  } else {
+    console.warn(line);
+  }
 }
 
 function isTimeoutError(err: unknown): boolean {
@@ -349,7 +478,7 @@ function assembleTextFromSse(rawText: string): string | null {
 async function parseProviderJson<T>(response: Response, label: string, providerKey: string): Promise<T | { __sseText: string }> {
   const rawText = await response.text().catch(() => '');
   if (!rawText || !rawText.trim()) {
-    throw new ProviderHttpError(`${label} returned an empty response body (HTTP ${response.status}).`, 502, 'upstream', { provider: providerKey });
+    throw new ProviderHttpError(`${label} returned an empty response body (HTTP ${response.status}).`, 502, 'invalid_response', { provider: providerKey });
   }
   try {
     return JSON.parse(rawText) as T;
@@ -362,7 +491,7 @@ async function parseProviderJson<T>(response: Response, label: string, providerK
         ? `${label} returned an HTML error page instead of JSON (HTTP ${response.status}).`
         : `${label} returned malformed non-JSON data (HTTP ${response.status}).`,
       502,
-      'upstream',
+      'invalid_response',
       { provider: providerKey },
     );
   }
@@ -394,7 +523,7 @@ async function extractHttpErrorDetail(response: Response): Promise<string> {
 function deriveExhaustedHttpStatus(failures: Array<{ status: number; category: ProviderErrorCategory }>): number {
   if (failures.length === 0) return 502;
   if (failures.every(f => f.category === 'rate_limit')) return 429;
-  if (failures.every(f => f.category === 'timeout')) return 504;
+  if (failures.every(f => f.category === 'timeout' || f.category === 'budget_exhausted')) return 504;
   if (failures.every(f => f.category === 'bad_request')) return 400;
   if (failures.every(f => f.category === 'auth')) return 503;
   return 502;
@@ -466,7 +595,7 @@ function findBalancedJsonCandidate(text: string): string | null {
 function extractFirstJson(text: string): unknown {
   const cleaned = stripJsonFences(text);
   if (!cleaned) {
-    throw new ProviderHttpError('The AI provider returned an empty response when JSON was expected.', 502, 'validation');
+    throw new ProviderHttpError('The AI provider returned an empty response when JSON was expected.', 502, 'invalid_response');
   }
   try {
     return JSON.parse(cleaned);
@@ -481,36 +610,60 @@ function extractFirstJson(text: string): unknown {
       try {
         return JSON.parse(cleaned.slice(startObj, endObj + 1));
       } catch {
-        // Fall through to structured validation error below
+        // Fall through to structured invalid_response error below
       }
     }
-    throw new ProviderHttpError('The AI provider returned non-JSON output.', 502, 'validation');
+    throw new ProviderHttpError('The AI provider returned non-JSON output.', 502, 'invalid_response');
   }
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+async function withRetry<T>(
+  fn: (remainingCallTimeoutMs: number) => Promise<T>,
+  options: { maxAttempts: number; deadlineAt: number; callTimeoutMs: number; hasFallback: boolean },
+): Promise<T> {
   let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  for (let attempt = 1; attempt <= options.maxAttempts; attempt++) {
+    const remainingBudget = options.deadlineAt - Date.now();
+    const attemptTimeout = Math.min(options.callTimeoutMs, remainingBudget);
+    if (attempt > 1 && attemptTimeout < MIN_PROVIDER_REQUEST_MS) {
+      break;
+    }
     try {
-      return await fn();
+      return await fn(Math.max(1_000, attemptTimeout));
     } catch (err) {
       lastError = err;
+      const category: ProviderErrorCategory = err instanceof ProviderHttpError
+        ? err.category
+        : isTimeoutError(err)
+          ? 'timeout'
+          : 'upstream';
       const isPermanent =
-        err instanceof ProviderHttpError &&
-        (err.category === 'auth' || err.category === 'bad_request' || err.category === 'not_found' || err.category === 'validation');
+        category === 'auth' ||
+        category === 'bad_request' ||
+        category === 'not_found' ||
+        category === 'validation' ||
+        category === 'invalid_response' ||
+        category === 'budget_exhausted';
+      // Never retry a timed-out or rate-limited provider when healthy fallbacks exist.
+      const isTimeoutWithFallback = category === 'timeout' && options.hasFallback;
+      const isRateLimitWithFallback = category === 'rate_limit' && options.hasFallback;
       const retryable =
         !isPermanent &&
+        !isTimeoutWithFallback &&
+        !isRateLimitWithFallback &&
         (err instanceof ProviderHttpError
-          ? err.category === 'rate_limit' || err.category === 'upstream' || err.category === 'timeout'
+          ? category === 'rate_limit' || category === 'upstream' || category === 'timeout'
           : isTimeoutError(err) || (err instanceof Error && /network|fetch|econnreset|socket/i.test(err.message)));
-      if (!retryable || attempt >= maxAttempts) break;
+      if (!retryable || attempt >= options.maxAttempts) break;
       const retryAfterMs = err instanceof ProviderHttpError ? err.retryAfterMs : undefined;
-      if (retryAfterMs !== undefined && retryAfterMs > 5_000) {
-        // Don't block the request thread for long Retry-After windows; let fallback handle it.
+      if (retryAfterMs !== undefined && retryAfterMs > 2_000) {
         break;
       }
-      const jitter = Math.floor(Math.random() * 120);
-      const delayMs = retryAfterMs !== undefined ? retryAfterMs : 450 * attempt + jitter;
+      const jitter = Math.floor(Math.random() * 80);
+      const delayMs = retryAfterMs !== undefined ? retryAfterMs : 250 * attempt + jitter;
+      if (options.deadlineAt - Date.now() - delayMs < MIN_PROVIDER_REQUEST_MS) {
+        break;
+      }
       await new Promise(resolve => setTimeout(resolve, delayMs));
     }
   }
@@ -526,7 +679,7 @@ function createGeminiClient(): GoogleGenAI {
       apiKey,
       client: new GoogleGenAI({
         apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: timeoutMs },
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 30_000 },
       }),
     };
   }
@@ -567,18 +720,30 @@ async function requestGemini(
   const ai = createGeminiClient();
   const supportsXHigh = model === 'gemini-helium' || model === 'gemini-4-neon' || model === 'gemini-4-hydrogen';
   const safeThinkingLevel = thinkingLevel === 'xhigh' && !supportsXHigh ? 'high' : thinkingLevel;
+  const safeTimeoutMs = Math.max(1_000, callTimeoutMs);
   try {
-    const interaction = await ai.interactions.create({
-      model,
-      input: prompt,
-      system_instruction: systemInstruction,
-      store: false,
-      ...(safeThinkingLevel ? { generation_config: { thinking_level: safeThinkingLevel } } : {}),
-      ...(expectJson ? { response_format: { type: 'text', mime_type: 'application/json' } } : {}),
-    });
+    const interaction = await raceWithTimeout(
+      ai.interactions.create(
+        {
+          model,
+          input: prompt,
+          system_instruction: systemInstruction,
+          store: false,
+          ...(safeThinkingLevel ? { generation_config: { thinking_level: safeThinkingLevel } } : {}),
+          ...(expectJson ? { response_format: { type: 'text', mime_type: 'application/json' } } : {}),
+        },
+        {
+          timeout_ms: safeTimeoutMs,
+          retries: { strategy: 'none' },
+        },
+      ),
+      safeTimeoutMs,
+      `Gemini (${model})`,
+      'gemini',
+    );
     const text = extractGeminiInteractionText(interaction);
     if (!text) {
-      throw new ProviderHttpError(`Gemini (${model}) returned an empty response`, 502, 'upstream', { provider: 'gemini' });
+      throw new ProviderHttpError(`Gemini (${model}) returned an empty response`, 502, 'invalid_response', { provider: 'gemini' });
     }
     const usageObj = (interaction as { usage?: { input_tokens?: number; output_tokens?: number } }).usage;
     return {
@@ -588,7 +753,7 @@ async function requestGemini(
   } catch (err: unknown) {
     if (err instanceof ProviderHttpError) throw err;
     if (isTimeoutError(err)) {
-      throw new ProviderHttpError(`Gemini request timed out after ${Math.round(callTimeoutMs / 1000)}s`, 504, 'timeout', { provider: 'gemini' });
+      throw new ProviderHttpError(`Gemini request timed out after ${Math.round(safeTimeoutMs / 1000)}s`, 504, 'timeout', { provider: 'gemini' });
     }
     const body = (err as { body?: string; statusCode?: number; status?: number })?.body;
     const status = (err as { statusCode?: number; status?: number })?.statusCode || (err as { status?: number })?.status || 502;
@@ -652,7 +817,7 @@ async function requestMistral(
     ? stripThinkingTags(parsed.__sseText)
     : extractMessageContent(parsed.choices?.[0]?.message?.content);
   if (!text) {
-    throw new ProviderHttpError(`Mistral (${model}) returned an empty response`, 502, 'upstream', { provider: 'mistral' });
+    throw new ProviderHttpError(`Mistral (${model}) returned an empty response`, 502, 'invalid_response', { provider: 'mistral' });
   }
   const usage = '__sseText' in parsed ? undefined : parsed.usage;
   return {
@@ -695,6 +860,7 @@ async function requestOpenAICompatible(
   if (expectJson && includeResponseFormat && label !== 'Hugging Face') {
     body.response_format = { type: 'json_object' };
   }
+  const callDeadlineAt = Date.now() + Math.max(1_000, callTimeoutMs);
   const response = await fetch(`${base}/chat/completions`, {
     method: 'POST',
     signal: abortSignal(callTimeoutMs),
@@ -704,11 +870,13 @@ async function requestOpenAICompatible(
   if (!response.ok) {
     const detail = await extractHttpErrorDetail(response);
     // Some OpenRouter :free or NIM models reject response_format: { type: 'json_object' } with 400.
-    // Retry once without response_format so the model can still return JSON per the prompt instructions.
+    // Retry once without response_format using only the remaining call budget.
+    const remainingForRetry = callDeadlineAt - Date.now();
     if (
       response.status === 400 &&
       expectJson &&
       includeResponseFormat &&
+      remainingForRetry >= MIN_PROVIDER_REQUEST_MS &&
       /response_format|json_object|json_schema|not supported|unsupported/i.test(detail)
     ) {
       return requestOpenAICompatible(
@@ -720,7 +888,7 @@ async function requestOpenAICompatible(
         expectJson,
         systemInstruction,
         providerKey,
-        callTimeoutMs,
+        remainingForRetry,
         false,
       );
     }
@@ -737,7 +905,7 @@ async function requestOpenAICompatible(
   const text = '__sseText' in parsed
     ? stripThinkingTags(parsed.__sseText)
     : extractMessageContent(parsed.choices?.[0]?.message?.content);
-  if (!text) throw new ProviderHttpError(`${label} returned an empty response`, 502, 'upstream', { provider: providerKey });
+  if (!text) throw new ProviderHttpError(`${label} returned an empty response`, 502, 'invalid_response', { provider: providerKey });
   const usage = '__sseText' in parsed ? undefined : parsed.usage;
   return {
     value: expectJson ? extractFirstJson(text) : text,
@@ -787,7 +955,7 @@ async function requestCohereChat(
   const text = '__sseText' in parsed
     ? stripThinkingTags(parsed.__sseText)
     : stripThinkingTags(parsed.message?.content?.map(c => c.text || '').join('') || '');
-  if (!text) throw new ProviderHttpError('Cohere returned an empty response', 502, 'upstream', { provider: 'cohere' });
+  if (!text) throw new ProviderHttpError('Cohere returned an empty response', 502, 'invalid_response', { provider: 'cohere' });
   const usage = '__sseText' in parsed ? undefined : parsed.usage;
   return {
     value: expectJson ? extractFirstJson(text) : text,
@@ -907,7 +1075,13 @@ async function callProvider(
   prompt: string,
   expectJson = true,
   systemInstruction = 'You are StudyStein, a careful educational author. Return valid JSON only and never fabricate sources.',
-  options?: { callTimeoutMs?: number; thinkingLevel?: 'low' | 'medium' | 'high' | 'xhigh'; maxAttempts?: number },
+  options: {
+    callTimeoutMs: number;
+    budget: RequestBudget;
+    hasFallback: boolean;
+    thinkingLevel?: 'low' | 'medium' | 'high' | 'xhigh';
+    maxAttempts?: number;
+  },
 ): Promise<unknown> {
   const adapter = providerAdapters[provider];
   if (!adapter || !adapter.isConfigured()) {
@@ -915,20 +1089,51 @@ async function callProvider(
   }
   const safePrompt = redactPersonalData(prompt);
   const startedAt = Date.now();
-  const callTimeoutMs = options?.callTimeoutMs ?? perCallTimeoutCapMs();
+  const callTimeoutMs = Math.max(1_000, options.callTimeoutMs);
   try {
     const result = await withRetry(
-      () => adapter.invoke(safePrompt, expectJson, systemInstruction, callTimeoutMs, options?.thinkingLevel),
-      options?.maxAttempts ?? 2,
+      attemptTimeoutMs => adapter.invoke(safePrompt, expectJson, systemInstruction, attemptTimeoutMs, options.thinkingLevel),
+      {
+        maxAttempts: options.maxAttempts ?? (options.hasFallback ? 1 : 2),
+        deadlineAt: options.budget.deadlineAt,
+        callTimeoutMs,
+        hasFallback: options.hasFallback,
+      },
     );
-    recordProviderSuccess(provider, Date.now() - startedAt, result.usage);
+    const durationMs = Date.now() - startedAt;
+    recordProviderSuccess(provider, durationMs, result.usage);
+    logAiAttempt({
+      provider,
+      startedAt,
+      durationMs,
+      timeoutMs: callTimeoutMs,
+      outcome: 'success',
+      category: 'ok',
+      status: 200,
+      remainingBudgetMs: remainingBudgetMs(options.budget),
+    });
     return result.value;
   } catch (error) {
-    const latencyMs = Date.now() - startedAt;
-    recordProviderFailure(provider, error, latencyMs);
-    const status = error instanceof ProviderHttpError ? error.status : 502;
-    const category = error instanceof ProviderHttpError ? error.category : isTimeoutError(error) ? 'timeout' : 'upstream';
-    console.warn(`[StudyStein AI] provider=${provider} status=${status} category=${category} latencyMs=${latencyMs}`);
+    const durationMs = Date.now() - startedAt;
+    recordProviderFailure(provider, error, durationMs);
+    const status = error instanceof ProviderHttpError ? error.status : isTimeoutError(error) ? 504 : 502;
+    const category: ProviderErrorCategory = error instanceof ProviderHttpError
+      ? error.category
+      : isTimeoutError(error)
+        ? 'timeout'
+        : 'upstream';
+    const reason = error instanceof Error ? error.message : 'request failed';
+    logAiAttempt({
+      provider,
+      startedAt,
+      durationMs,
+      timeoutMs: callTimeoutMs,
+      outcome: 'failure',
+      category,
+      status,
+      remainingBudgetMs: remainingBudgetMs(options.budget),
+      reason,
+    });
     throw error;
   }
 }
@@ -944,24 +1149,47 @@ async function runStructuredPrompt<T>(
   if (configured.length === 0) {
     throw new Error('No AI provider is configured. Add a provider key (e.g. GEMINI_API_KEY or MISTRAL_API_KEY) to your server environment.');
   }
-  const deadlineAt = Date.now() + totalRequestBudgetMs();
+  const budget = getOrCreateBudget('structured_prompt');
   const failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }> = [];
-  for (const provider of configured) {
-    const remainingBeforeProvider = deadlineAt - Date.now();
-    if (remainingBeforeProvider < 2_500) {
+  for (let i = 0; i < configured.length; i += 1) {
+    const provider = configured[i];
+    const remainingProviders = configured.length - i;
+    const hasFallback = remainingProviders > 1;
+    const remainingBeforeProvider = remainingBudgetMs(budget);
+    const allocatedTimeoutMs = allocateProviderTimeoutMs(remainingBeforeProvider, remainingProviders);
+    if (allocatedTimeoutMs === 0) {
+      const reason = `skipped because the server request time budget was nearly exhausted (${remainingBeforeProvider}ms remaining, need >= ${MIN_PROVIDER_REQUEST_MS}ms)`;
+      logAiAttempt({
+        provider,
+        startedAt: Date.now(),
+        durationMs: 0,
+        timeoutMs: 0,
+        outcome: 'skipped',
+        category: 'budget_exhausted',
+        status: 504,
+        remainingBudgetMs: remainingBeforeProvider,
+        reason,
+      });
       failures.push({
         provider,
         status: 504,
-        category: 'timeout',
-        message: 'skipped because the server request time budget was nearly exhausted',
+        category: 'budget_exhausted',
+        message: reason,
       });
-      break;
+      continue;
     }
     let validationFeedback = '';
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const remainingMs = deadlineAt - Date.now();
-      if (remainingMs < 2_000) break;
-      const callTimeoutMs = Math.min(perCallTimeoutCapMs(), remainingMs);
+      const remainingMs = remainingBudgetMs(budget);
+      const callTimeoutMs = attempt === 0
+        ? allocatedTimeoutMs
+        : Math.min(allocatedTimeoutMs, hasFallback ? Math.floor(remainingMs * 0.6) : remainingMs);
+      if (attempt > 0) {
+        const reserveNeeded = hasFallback ? reservePerFallbackMs() : 0;
+        if (remainingMs < MIN_VALIDATION_RETRY_BUDGET_MS || remainingMs - callTimeoutMs < reserveNeeded || callTimeoutMs < MIN_PROVIDER_REQUEST_MS) {
+          break;
+        }
+      }
       const requestPrompt = attempt === 0
         ? prompt
         : `${prompt}\n\nYour previous response did not pass validation. Correct these issues and return the complete JSON again:\n${validationFeedback}`;
@@ -969,18 +1197,25 @@ async function runStructuredPrompt<T>(
       try {
         raw = await callProvider(provider, requestPrompt, true, systemInstruction, {
           callTimeoutMs,
+          budget,
+          hasFallback,
           thinkingLevel: options?.thinkingLevel,
-          maxAttempts: configured.length > 1 && isVercelRuntime() ? 1 : 2,
+          maxAttempts: hasFallback ? 1 : 2,
         });
       } catch (error) {
-        if (attempt === 0 && error instanceof ProviderHttpError && error.category === 'validation') {
-          validationFeedback = error.message.slice(0, 800);
+        const category: ProviderErrorCategory = error instanceof ProviderHttpError
+          ? error.category
+          : isTimeoutError(error)
+            ? 'timeout'
+            : 'upstream';
+        if (attempt === 0 && category === 'validation') {
+          validationFeedback = (error instanceof Error ? error.message : 'invalid output').slice(0, 800);
           continue;
         }
         failures.push({
           provider,
           status: error instanceof ProviderHttpError ? error.status : isTimeoutError(error) ? 504 : 502,
-          category: error instanceof ProviderHttpError ? error.category : isTimeoutError(error) ? 'timeout' : 'upstream',
+          category,
           message: error instanceof Error ? error.message : 'request failed',
         });
         break;
@@ -989,16 +1224,24 @@ async function runStructuredPrompt<T>(
       try {
         return { data: parseFn(raw), provider };
       } catch (error) {
+        const msg = error instanceof Error ? error.message : 'response validation failed';
         if (attempt === 0) {
-          validationFeedback = error instanceof Error ? error.message.slice(0, 800) : 'The JSON did not match the required schema.';
-          continue;
+          const remainingAfterParse = remainingBudgetMs(budget);
+          const canRetryValidation =
+            remainingAfterParse >= MIN_VALIDATION_RETRY_BUDGET_MS &&
+            (!hasFallback || remainingAfterParse >= reservePerFallbackMs() + MIN_PROVIDER_REQUEST_MS);
+          if (canRetryValidation) {
+            validationFeedback = msg.slice(0, 800);
+            continue;
+          }
         }
         failures.push({
           provider,
           status: 502,
           category: 'validation',
-          message: error instanceof Error ? error.message : 'response validation failed',
+          message: msg,
         });
+        break;
       }
     }
   }
@@ -1015,6 +1258,13 @@ export async function rerankContext(query: string, sourceText: string): Promise<
   if (!process.env.COHERE_API_KEY || sourceText.length < 1800) {
     return sourceText.slice(0, 30_000);
   }
+  const activeBudget = requestBudgetStorage.getStore();
+  if (activeBudget) {
+    const remaining = remainingBudgetMs(activeBudget);
+    if (remaining < 18_000) {
+      return sourceText.slice(0, 30_000);
+    }
+  }
   const chunks = sourceText
     .split(/\n{2,}/)
     .map(c => c.trim())
@@ -1022,10 +1272,13 @@ export async function rerankContext(query: string, sourceText: string): Promise<
     .slice(0, 40);
   if (chunks.length < 4) return sourceText.slice(0, 30_000);
 
+  const rerankTimeoutMs = activeBudget
+    ? Math.min(5_000, Math.max(1_000, remainingBudgetMs(activeBudget) - 15_000))
+    : 5_000;
   try {
     const response = await fetch('https://api.cohere.com/v2/rerank', {
       method: 'POST',
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(rerankTimeoutMs),
       headers: {
         authorization: `Bearer ${process.env.COHERE_API_KEY}`,
         'content-type': 'application/json',
@@ -1067,43 +1320,65 @@ export async function answerQuestion(input: { question: string; topic: string; g
   if (!configured.length) {
     throw new Error('No AI provider is configured. Add a provider key (e.g. GEMINI_API_KEY or MISTRAL_API_KEY) to your server environment.');
   }
-  const focusedSource = await rerankContext(input.question, input.sourceText);
-  const prompt = `Answer the learner or teacher's question for grade ${input.grade || 'unspecified'} about ${input.topic}. Explain the concept step-by-step rather than giving a one-word reply. Use the supplied lesson materials as the primary evidence. If the answer is not present in the material, say so and clearly mark any general-knowledge explanation. Never invent citations. Return plain text.\n\nQuestion: ${input.question}\n\nMaterials:\n${focusedSource.slice(0, 30000)}`;
-  const systemInstruction = 'You are StudyStein Tutor, a clear, patient educator. Explain concepts clearly in plain text without inventing sources.';
-  const failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }> = [];
+  const budget = getOrCreateBudget('answer_question');
+  return runWithRequestBudget(
+    async () => {
+      const focusedSource = await rerankContext(input.question, input.sourceText);
+      const prompt = `Answer the learner or teacher's question for grade ${input.grade || 'unspecified'} about ${input.topic}. Explain the concept step-by-step rather than giving a one-word reply. Use the supplied lesson materials as the primary evidence. If the answer is not present in the material, say so and clearly mark any general-knowledge explanation. Never invent citations. Return plain text.\n\nQuestion: ${input.question}\n\nMaterials:\n${focusedSource.slice(0, 30000)}`;
+      const systemInstruction = 'You are StudyStein Tutor, a clear, patient educator. Explain concepts clearly in plain text without inventing sources.';
+      const failures: Array<{ provider: string; status: number; category: ProviderErrorCategory; message: string }> = [];
 
-  const deadlineAt = Date.now() + totalRequestBudgetMs();
-  for (const provider of configured) {
-    const remainingMs = deadlineAt - Date.now();
-    if (remainingMs < 2_500) {
-      failures.push({ provider, status: 504, category: 'timeout', message: 'skipped due to server request time budget' });
-      break;
-    }
-    try {
-      const callTimeoutMs = Math.min(perCallTimeoutCapMs(), remainingMs);
-      const value = await callProvider(provider, prompt, false, systemInstruction, {
-        callTimeoutMs,
-        maxAttempts: configured.length > 1 && isVercelRuntime() ? 1 : 2,
-      });
-      if (typeof value === 'string' && value.trim()) return { text: value.trim(), provider };
-      if (typeof value === 'object' && value !== null && 'text' in value) {
-        const text = String((value as { text: unknown }).text).trim();
-        if (text) return { text, provider };
+      for (let i = 0; i < configured.length; i += 1) {
+        const provider = configured[i];
+        const remainingProviders = configured.length - i;
+        const hasFallback = remainingProviders > 1;
+        const remainingMs = remainingBudgetMs(budget);
+        const callTimeoutMs = allocateProviderTimeoutMs(remainingMs, remainingProviders);
+        if (callTimeoutMs === 0) {
+          const reason = `skipped because the server request time budget was nearly exhausted (${remainingMs}ms remaining, need >= ${MIN_PROVIDER_REQUEST_MS}ms)`;
+          logAiAttempt({
+            provider,
+            startedAt: Date.now(),
+            durationMs: 0,
+            timeoutMs: 0,
+            outcome: 'skipped',
+            category: 'budget_exhausted',
+            status: 504,
+            remainingBudgetMs: remainingMs,
+            reason,
+          });
+          failures.push({ provider, status: 504, category: 'budget_exhausted', message: reason });
+          continue;
+        }
+        try {
+          const value = await callProvider(provider, prompt, false, systemInstruction, {
+            callTimeoutMs,
+            budget,
+            hasFallback,
+            maxAttempts: hasFallback ? 1 : 2,
+          });
+          if (typeof value === 'string' && value.trim()) return { text: value.trim(), provider };
+          if (typeof value === 'object' && value !== null && 'text' in value) {
+            const text = String((value as { text: unknown }).text).trim();
+            if (text) return { text, provider };
+          }
+          failures.push({ provider, status: 502, category: 'invalid_response', message: 'Returned an empty answer.' });
+        } catch (error) {
+          failures.push({
+            provider,
+            status: error instanceof ProviderHttpError ? error.status : isTimeoutError(error) ? 504 : 502,
+            category: error instanceof ProviderHttpError ? error.category : isTimeoutError(error) ? 'timeout' : 'upstream',
+            message: error instanceof Error ? error.message : 'request failed',
+          });
+        }
       }
-      failures.push({ provider, status: 502, category: 'upstream', message: 'Returned an empty answer.' });
-    } catch (error) {
-      failures.push({
-        provider,
-        status: error instanceof ProviderHttpError ? error.status : isTimeoutError(error) ? 504 : 502,
-        category: error instanceof ProviderHttpError ? error.category : isTimeoutError(error) ? 'timeout' : 'upstream',
-        message: error instanceof Error ? error.message : 'request failed',
-      });
-    }
-  }
-  throw new ProviderExhaustedError(
-    `All configured AI providers failed to answer the question: ${formatFailureSummary(failures)}`,
-    failures,
-    deriveExhaustedHttpStatus(failures),
+      throw new ProviderExhaustedError(
+        `All configured AI providers failed to answer the question: ${formatFailureSummary(failures)}`,
+        failures,
+        deriveExhaustedHttpStatus(failures),
+      );
+    },
+    { budgetMs: remainingBudgetMs(budget), label: 'answer_question' },
   );
 }
 

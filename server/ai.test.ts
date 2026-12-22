@@ -19,6 +19,7 @@ import {
   ProviderExhaustedError,
   providerStatus,
   resetProviderHealthForTests,
+  runWithRequestBudget,
 } from './ai.js';
 import { DiagramVisualSchema } from './types.js';
 
@@ -149,21 +150,23 @@ describe('provider adapter safety',()=>{
     expect(requestBody.response_format.type).toBe('json_object');
   });
 
-  it('times out a provider request and falls back without fabricating a response', async () => {
+  it('times out a provider request and falls back immediately without wasting retries', async () => {
     process.env.AI_PROVIDER_ORDER = 'groq,openrouter';
     process.env.GROQ_API_KEY = 'groq-test-key';
     process.env.OPENROUTER_API_KEY = 'openrouter-test-key';
     const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
     const fetchMock = vi.spyOn(globalThis, 'fetch')
       .mockRejectedValueOnce(timeout)
-      .mockRejectedValueOnce(timeout)
       .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })));
 
     const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
 
     expect(result.provider).toBe('openrouter');
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(fetchMock.mock.calls[2][0]).toContain('openrouter.ai');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toContain('api.groq.com');
+    expect(fetchMock.mock.calls[1][0]).toContain('openrouter.ai');
+    expect(getProviderHealth().groq.lastErrorCategory).toBe('timeout');
+    expect(getProviderHealth().groq.inCooldown).toBe(true);
   });
 
   it('defaults Gemini to gemini-helium', () => {
@@ -293,21 +296,21 @@ describe('provider adapter safety',()=>{
     expect(result.lesson.title).toBe('Forces');
   });
 
-  it('handles HTTP 200 HTML and empty bodies from a provider and falls back to the next provider', async () => {
+  it('handles HTTP 200 HTML and empty bodies from providers and falls back immediately without retries', async () => {
     process.env.AI_PROVIDER_ORDER = 'groq,openrouter,mistral';
     process.env.GROQ_API_KEY = 'groq-test-key';
     process.env.OPENROUTER_API_KEY = 'openrouter-test-key';
     process.env.MISTRAL_API_KEY = 'mistral-test-key';
     const fetchMock = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(new Response('<html><body>Bad Gateway</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }))
-      .mockResolvedValueOnce(new Response('<html><body>Bad Gateway</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }))
-      .mockResolvedValueOnce(new Response('', { status: 200 }))
       .mockResolvedValueOnce(new Response('', { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })));
 
     const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
     expect(result.provider).toBe('mistral');
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(getProviderHealth().groq.lastErrorCategory).toBe('invalid_response');
+    expect(getProviderHealth().openrouter.lastErrorCategory).toBe('invalid_response');
   });
 
   it('assembles unexpected SSE streaming responses cleanly', async () => {
@@ -358,7 +361,124 @@ describe('provider adapter safety',()=>{
     const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
     expect(result.provider).toBe('gemini');
     expect(result.lesson.title).toBe('Forces');
-    expect(geminiMocks.createInteraction).toHaveBeenCalledWith(expect.objectContaining({ model: DEFAULT_GEMINI_MODEL }));
+    expect(geminiMocks.createInteraction).toHaveBeenCalledWith(
+      expect.objectContaining({ model: DEFAULT_GEMINI_MODEL }),
+      expect.objectContaining({
+        timeout_ms: expect.any(Number),
+        retries: { strategy: 'none' },
+      }),
+    );
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('gemini-1.5-flash'));
   });
+
+  it('uses Groq as the first provider and logs secret-safe timing diagnostics', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq,gemini';
+    process.env.GROQ_API_KEY = 'gsk_supersecretkey1234567890123456';
+    process.env.GEMINI_API_KEY = 'AIzaSuperSecretKey1234567890123456';
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })),
+    );
+
+    const result = await generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' });
+    expect(result.provider).toBe('groq');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(geminiMocks.createInteraction).not.toHaveBeenCalled();
+
+    const logLine = infoSpy.mock.calls.map(c => String(c[0])).find(line => line.includes('provider=groq')) || '';
+    expect(logLine).toContain('startedAt=');
+    expect(logLine).toContain('durationMs=');
+    expect(logLine).toContain('timeoutMs=');
+    expect(logLine).toContain('remainingBudgetMs=');
+    expect(logLine).toContain('category=ok');
+    expect(logLine).not.toContain('gsk_supersecretkey1234567890123456');
+  });
+
+  it('cuts off a hanging Gemini call at its allocated timeout so Groq succeeds within the shared budget', async () => {
+    process.env.AI_PROVIDER_ORDER = 'gemini,groq';
+    process.env.GEMINI_API_KEY = 'gemini-test-key';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // Simulate Gemini hanging forever (never resolving)
+    geminiMocks.createInteraction.mockImplementationOnce(() => new Promise(() => {}));
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(validLesson) } }] })),
+    );
+
+    const result = await runWithRequestBudget(
+      () => generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' }),
+      { budgetMs: 7_000 },
+    );
+
+    expect(result.provider).toBe('groq');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toContain('api.groq.com');
+    expect(getProviderHealth().gemini.lastErrorCategory).toBe('timeout');
+    const warnLine = warnSpy.mock.calls.map(c => String(c[0])).find(line => line.includes('provider=gemini')) || '';
+    expect(warnLine).toContain('category=timeout');
+    expect(warnLine).toContain('remainingBudgetMs=');
+  }, 10_000);
+
+  it('skips providers cleanly when remaining server request time budget is below the minimum threshold', async () => {
+    process.env.AI_PROVIDER_ORDER = 'groq,mistral';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+    process.env.MISTRAL_API_KEY = 'mistral-test-key';
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    let caught: unknown;
+    try {
+      await runWithRequestBudget(
+        () => generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' }),
+        { budgetMs: 1_500 },
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(caught).toBeInstanceOf(ProviderExhaustedError);
+    const exhausted = caught as ProviderExhaustedError;
+    expect(exhausted.httpStatus).toBe(504);
+    expect(exhausted.failures.map(f => f.category)).toEqual(['budget_exhausted', 'budget_exhausted']);
+    expect(exhausted.message).toContain('1500ms remaining');
+    const warnLines = warnSpy.mock.calls.map(c => String(c[0]));
+    expect(warnLines.some(l => l.includes('provider=groq') && l.includes('outcome=skipped') && l.includes('category=budget_exhausted'))).toBe(true);
+  });
+
+  it('fails over cleanly when all providers respond slowly without exceeding the shared budget', async () => {
+    process.env.AI_PROVIDER_ORDER = 'gemini,groq';
+    process.env.GEMINI_API_KEY = 'gemini-test-key';
+    process.env.GROQ_API_KEY = 'groq-test-key';
+
+    geminiMocks.createInteraction.mockImplementationOnce(() => new Promise(() => {}));
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      (_input, init) => new Promise((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig) {
+          sig.addEventListener('abort', () => reject(new DOMException('Aborted', 'TimeoutError')));
+        }
+      }),
+    );
+
+    const started = Date.now();
+    let caught: unknown;
+    try {
+      await runWithRequestBudget(
+        () => generateLesson({ topic: 'Forces', prompt: 'Explain forces', sourceText: '' }),
+        { budgetMs: 6_500 },
+      );
+    } catch (err) {
+      caught = err;
+    }
+    const elapsed = Date.now() - started;
+
+    expect(caught).toBeInstanceOf(ProviderExhaustedError);
+    const exhausted = caught as ProviderExhaustedError;
+    expect(exhausted.httpStatus).toBe(504);
+    expect(exhausted.failures.map(f => f.provider)).toEqual(['gemini', 'groq']);
+    expect(exhausted.failures.every(f => f.category === 'timeout')).toBe(true);
+    expect(elapsed).toBeLessThan(8_500);
+  }, 12_000);
 });
